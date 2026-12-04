@@ -1,0 +1,8 @@
+{
+  "name": "KodaBridge — ШІ-помічник для коду (ПК + Телефон)",
+  "description": "Розумний ШІ-помічник для коду з керуванням з телефону та ПК у реальному часі й прямим відкриттям та редагуванням файлів на комп'ютері.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
