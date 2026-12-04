@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
+import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   GoogleGenAI,
@@ -16,9 +17,11 @@ import type {
   AiEngineMode,
   AiPersona,
   ChatMessage,
+  ChatSessionRecord,
   ConnectedDevice,
   DeviceRole,
   FileChangeRecord,
+  KanbanTask,
   MemoryCategory,
   MemoryItem,
   PendingFileChange,
@@ -34,11 +37,37 @@ import {
   formatPairingCode,
   generatePairingCode,
   isSafeRelativePath,
+  isValidGithubRepoSlug,
   isValidPairingCode,
   normalizeWorkspacePath,
+  sanitizeGithubBranch,
+  sanitizeProjectName,
   searchWorkspaceFiles,
 } from './src/shared/workspaceUtils.ts';
 import { createDemoWorkspace } from './src/server/demoWorkspace.ts';
+import {
+  createDefaultProjectMap,
+  createNewProjectInMap,
+  createProjectWorkspace,
+  deleteProjectFromMap,
+  getProjectSummaries,
+  type ProjectWorkspace,
+} from './src/server/projectManager.ts';
+import {
+  createChatSession,
+  deleteChatSession,
+  getChatSessionSummaries,
+  startNewChatSession,
+  switchChatSession,
+  syncActiveChatSession,
+} from './src/server/chatSessionManager.ts';
+import { fetchAndParseWebpage, searchLiveWeb } from './src/server/webBrowserService.ts';
+import {
+  fetchGithubRepoTree,
+  readGithubFile,
+  searchGithubRepos,
+  writeGithubFile,
+} from './src/server/githubService.ts';
 import { generatePcAgentScript, generatePcLauncherScript } from './src/server/pcAgentTemplate.ts';
 import {
   callServerFreeCloudCascade,
@@ -75,6 +104,23 @@ import {
   sanitizeWsLabel,
 } from './src/server/serverSecurity.ts';
 import { upsertPendingChange } from './src/utils/diffUtils.ts';
+import {
+  buildAttachmentPromptContext,
+  isSafeInlineServeMime,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_ATTACHMENT_BYTES,
+  processUploadedAttachment,
+  toAttachmentSummary,
+  type StoredAttachment,
+} from './src/server/attachmentProcessor.ts';
+import {
+  buildTaskAiPrompt,
+  createKanbanTask,
+  deleteKanbanTask,
+  getNextQueuedTask,
+  resolvePostAiTaskStatus,
+  updateKanbanTask,
+} from './src/server/taskManager.ts';
 
 interface ClientConnection {
   ws: WebSocket;
@@ -93,6 +139,8 @@ interface PendingRpc {
 
 interface RoomSession {
   roomId: string;
+  activeProjectId: string;
+  projects: Map<string, ProjectWorkspace>;
   workspaceSource: WorkspaceSource;
   workspaceName: string;
   sandboxFiles: Record<string, string>;
@@ -103,11 +151,18 @@ interface RoomSession {
   activeFileDirty: boolean;
   clients: Map<string, ClientConnection>;
   messages: ChatMessage[];
+  activeChatSessionId: string;
+  chatSessions: Map<string, ChatSessionRecord>;
   changes: FileChangeRecord[];
   pendingChanges: PendingFileChange[];
+  tasks: KanbanTask[];
   aiBusy: boolean;
   ollamaModels: string[];
+  githubRepo: string;
+  githubBranch: string;
+  githubToken: string;
   pendingRpcs: Map<string, PendingRpc>;
+  attachments: Map<string, StoredAttachment>;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -167,51 +222,126 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function saveActiveProjectState(room: RoomSession): void {
+  const cur = room.projects.get(room.activeProjectId);
+  if (!cur) return;
+  cur.source = room.workspaceSource;
+  cur.name = room.workspaceName;
+  cur.sandboxFiles = room.sandboxFiles;
+  cur.filePaths = room.filePaths;
+  cur.activeFilePath = room.activeFilePath;
+  cur.activeFileContent = room.activeFileContent;
+  cur.activeFileSavedContent = room.activeFileSavedContent;
+  cur.changes = room.changes;
+  cur.pendingChanges = room.pendingChanges;
+  cur.tasks = room.tasks;
+  if (cur.source === 'github' && room.githubRepo) {
+    cur.githubRepo = room.githubRepo;
+    cur.githubBranch = room.githubBranch || 'main';
+  }
+}
+
+function loadActiveProjectState(room: RoomSession, proj: ProjectWorkspace): void {
+  room.activeProjectId = proj.id;
+  room.workspaceSource = proj.source;
+  room.workspaceName = proj.name;
+  room.sandboxFiles = proj.sandboxFiles;
+  room.filePaths = proj.filePaths;
+  room.activeFilePath = proj.activeFilePath;
+  room.activeFileContent = proj.activeFileContent;
+  room.activeFileSavedContent = proj.activeFileSavedContent;
+  room.activeFileDirty = proj.activeFileContent !== proj.activeFileSavedContent;
+  room.changes = proj.changes;
+  room.pendingChanges = proj.pendingChanges;
+  room.tasks = proj.tasks;
+  if (proj.githubRepo) {
+    room.githubRepo = proj.githubRepo;
+    room.githubBranch = proj.githubBranch || 'main';
+  }
+}
+
+function resolveRoomGithubToken(room: RoomSession): string {
+  return (room.githubToken || process.env.GITHUB_TOKEN || '').trim();
+}
+
 function getOrCreateRoom(rawRoomId?: string): RoomSession {
   const formatted = rawRoomId ? formatPairingCode(rawRoomId) : '';
   const roomId = isValidPairingCode(formatted) ? formatted : generatePairingCode();
 
   let room = rooms.get(roomId);
   if (!room) {
-    const sandboxFiles = createDemoWorkspace();
-    const filePaths = Object.keys(sandboxFiles).sort();
-    const defaultPath = filePaths.includes('src/utils/math.ts')
+    const { projects, activeProjectId } = createDefaultProjectMap();
+    const initialProj = projects.get(activeProjectId)!;
+    const defaultPath = initialProj.filePaths.includes('src/utils/math.ts')
       ? 'src/utils/math.ts'
-      : filePaths[0] ?? null;
+      : initialProj.activeFilePath;
+    if (defaultPath) {
+      initialProj.activeFilePath = defaultPath;
+      initialProj.activeFileContent = initialProj.sandboxFiles[defaultPath] ?? '';
+      initialProj.activeFileSavedContent = initialProj.activeFileContent;
+    }
+
+    const initialChatSession = createChatSession({ projectName: initialProj.name });
+    const chatSessions = new Map<string, ChatSessionRecord>([
+      [initialChatSession.id, initialChatSession],
+    ]);
 
     room = {
       roomId,
-      workspaceSource: 'sandbox',
-      workspaceName: 'starter-app (Пісочниця)',
-      sandboxFiles,
-      filePaths,
-      activeFilePath: defaultPath,
-      activeFileContent: defaultPath ? sandboxFiles[defaultPath] : '',
-      activeFileSavedContent: defaultPath ? sandboxFiles[defaultPath] : '',
+      activeProjectId,
+      projects,
+      workspaceSource: initialProj.source,
+      workspaceName: initialProj.name,
+      sandboxFiles: initialProj.sandboxFiles,
+      filePaths: initialProj.filePaths,
+      activeFilePath: initialProj.activeFilePath,
+      activeFileContent: initialProj.activeFileContent,
+      activeFileSavedContent: initialProj.activeFileSavedContent,
       activeFileDirty: false,
       clients: new Map(),
-      messages: [
-        {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          text: 'Вітаю! Я KodaBridge — ваш ШІ-помічник для коду. Працюю з ПК і телефоном без обовʼязкових API-ключів (через безкоштовні хмарні сервери, локальний Ollama або вбудований офлайн-двигун). Попросіть мене відкрити, перевірити або змінити будь-який файл!',
-          sourceDevice: 'pc',
-          providerLabel: 'KodaBridge',
-          timestamp: Date.now(),
-        },
-      ],
-      changes: [],
-      pendingChanges: [],
+      messages: [...initialChatSession.messages],
+      activeChatSessionId: initialChatSession.id,
+      chatSessions,
+      changes: initialProj.changes,
+      pendingChanges: initialProj.pendingChanges,
+      tasks: initialProj.tasks,
       aiBusy: false,
       ollamaModels: [],
+      githubRepo: '',
+      githubBranch: 'main',
+      githubToken: process.env.GITHUB_TOKEN?.trim() || '',
       pendingRpcs: new Map(),
+      attachments: new Map(),
     };
     rooms.set(roomId, room);
   }
   return room;
 }
 
+const MAX_ROOM_ATTACHMENTS_BYTES = 64 * 1024 * 1024;
+const MAX_ROOM_ATTACHMENTS_COUNT = 40;
+
+function storeRoomAttachment(room: RoomSession, att: StoredAttachment): void {
+  room.attachments.set(att.id, att);
+  let totalBytes = 0;
+  for (const item of room.attachments.values()) {
+    totalBytes += item.size;
+  }
+  if (room.attachments.size > MAX_ROOM_ATTACHMENTS_COUNT || totalBytes > MAX_ROOM_ATTACHMENTS_BYTES) {
+    for (const [oldId, oldItem] of room.attachments.entries()) {
+      if (oldId === att.id) continue;
+      room.attachments.delete(oldId);
+      totalBytes -= oldItem.size;
+      if (room.attachments.size <= MAX_ROOM_ATTACHMENTS_COUNT && totalBytes <= MAX_ROOM_ATTACHMENTS_BYTES) {
+        break;
+      }
+    }
+  }
+}
+
 function getRoomSnapshot(room: RoomSession): RoomSnapshot {
+  saveActiveProjectState(room);
+  syncActiveChatSession(room.chatSessions, room.activeChatSessionId, room.messages, room.workspaceName);
   const devices: ConnectedDevice[] = Array.from(room.clients.values()).map((c) => ({
     clientId: c.clientId,
     role: c.role,
@@ -221,6 +351,8 @@ function getRoomSnapshot(room: RoomSession): RoomSnapshot {
 
   return {
     roomId: room.roomId,
+    activeProjectId: room.activeProjectId,
+    projects: getProjectSummaries(room.projects),
     workspaceSource: room.workspaceSource,
     workspaceName: room.workspaceName,
     filePaths: room.filePaths,
@@ -230,11 +362,18 @@ function getRoomSnapshot(room: RoomSession): RoomSnapshot {
     activeFileDirty: room.activeFileDirty,
     devices,
     messages: room.messages,
+    activeChatSessionId: room.activeChatSessionId,
+    chatSessions: getChatSessionSummaries(room.chatSessions, room.activeChatSessionId),
     changes: room.changes,
     pendingChanges: room.pendingChanges,
+    tasks: room.tasks,
     memories: persistentMemories,
     aiBusy: room.aiBusy,
     ollamaModels: room.ollamaModels,
+    githubConnected: Boolean(room.githubRepo),
+    githubHasToken: Boolean(resolveRoomGithubToken(room)),
+    githubRepo: room.githubRepo || undefined,
+    githubBranch: room.githubBranch || undefined,
   };
 }
 
@@ -621,6 +760,100 @@ const aiTools: FunctionDeclaration[] = [
       required: ['query'],
     },
   },
+  {
+    name: 'web_search',
+    description: 'Знайти актуальну інформацію, документацію, бібліотеки чи приклади в інтернеті.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Пошуковий запит в інтернеті',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'browse_url',
+    description: 'Відкрити зовнішній веб-сайт або сторінку документації за URL і прочитати її текст та посилання.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: {
+          type: Type.STRING,
+          description: 'Повний https:// або http:// URL сторінки',
+        },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'github_search',
+    description: 'Знайти публічні репозиторії на GitHub за ключовими словами.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Пошуковий запит для GitHub',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'github_read',
+    description: 'Прочитати файл безпосередньо з GitHub репозиторію.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: {
+          type: Type.STRING,
+          description: 'Репозиторій у форматі owner/repo',
+        },
+        path: {
+          type: Type.STRING,
+          description: 'Відносний шлях до файлу у репозиторії',
+        },
+        branch: {
+          type: Type.STRING,
+          description: 'Назва гілки (необовʼязково, за замовчуванням main)',
+        },
+      },
+      required: ['repo', 'path'],
+    },
+  },
+  {
+    name: 'github_write',
+    description: 'Створити або оновити файл у GitHub репозиторії та зробити коміт (потрібен токен GitHub).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: {
+          type: Type.STRING,
+          description: 'Репозиторій у форматі owner/repo',
+        },
+        path: {
+          type: Type.STRING,
+          description: 'Відносний шлях до файлу в репозиторії',
+        },
+        content: {
+          type: Type.STRING,
+          description: 'Повний вміст файлу для запису в GitHub',
+        },
+        message: {
+          type: Type.STRING,
+          description: 'Повідомлення коміту',
+        },
+        branch: {
+          type: Type.STRING,
+          description: 'Назва гілки',
+        },
+      },
+      required: ['repo', 'path', 'content', 'message'],
+    },
+  },
 ];
 
 async function generateGeminiWithRetry(
@@ -702,6 +935,26 @@ function buildWorkspaceCallbacks(room: RoomSession): WorkspaceToolCallbacks {
       return { path: res.path };
     },
     searchFiles: (query) => searchRoomFiles(room, query),
+    webSearch: (query) => searchLiveWeb(query, getGeminiClient()),
+    browseUrl: (url) => fetchAndParseWebpage(url),
+    githubSearch: (query) => searchGithubRepos(query, resolveRoomGithubToken(room)),
+    githubRead: (repoSlug, filePath, branch) => {
+      const targetRepo = repoSlug.trim() || room.githubRepo;
+      const targetBranch = branch || room.githubBranch || 'main';
+      return readGithubFile(targetRepo, filePath, targetBranch, resolveRoomGithubToken(room));
+    },
+    githubWrite: (repoSlug, filePath, content, message, branch) => {
+      const targetRepo = repoSlug.trim() || room.githubRepo;
+      const targetBranch = branch || room.githubBranch || 'main';
+      return writeGithubFile(
+        targetRepo,
+        filePath,
+        content,
+        message,
+        targetBranch,
+        resolveRoomGithubToken(room)
+      );
+    },
     onToolStep: (steps) => {
       broadcast(room, { type: 'ai:tool_step', steps });
     },
@@ -716,24 +969,30 @@ async function runGeminiToolLoop(
   sourceDevice: DeviceRole,
   thinkingMode: 'fast' | 'deep',
   memoryBlock = '',
-  knowledgeBlock = ''
+  knowledgeBlock = '',
+  inlineParts: Array<{ inlineData: { mimeType: string; data: string } }> = []
 ): Promise<{ text: string; toolSteps: ToolStepLog[]; editedPaths: string[] }> {
   const toolSteps: ToolStepLog[] = [];
   const editedPaths = new Set<string>();
 
   const recentHistory = room.messages
+    .filter((m) => !m.error && !m.archived)
     .slice(-10, -1)
-    .filter((m) => !m.error)
     .map((m) => ({
       role: m.role === 'user' ? ('user' as const) : ('model' as const),
       parts: [{ text: m.text }],
     }));
 
+  const userParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+    ...inlineParts,
+    { text: `${contextHeader}\n\nЗапит користувача:\n${userText}` },
+  ];
+
   const contents: Content[] = [
     ...recentHistory,
     {
       role: 'user',
-      parts: [{ text: `${contextHeader}\n\nЗапит користувача:\n${userText}` }],
+      parts: userParts,
     },
   ];
 
@@ -848,6 +1107,62 @@ async function runGeminiToolLoop(
           stepLog.status = 'done';
           stepLog.summary = `Пошук "${query}": знайдено ${matches.length} збігів`;
           resultPayload = { matches };
+        } else if (callName === 'web_search') {
+          const query = String(args.query ?? '');
+          const webRes = await searchLiveWeb(query, getGeminiClient());
+          stepLog.status = 'done';
+          stepLog.summary = `Пошук в інтернеті "${query}": ${webRes.sources.length} джерел`;
+          resultPayload = {
+            answer: webRes.answer.slice(0, 3500),
+            sources: webRes.sources.slice(0, 6),
+          };
+        } else if (callName === 'browse_url') {
+          const url = String(args.url ?? '');
+          const page = await fetchAndParseWebpage(url);
+          stepLog.status = 'done';
+          stepLog.url = page.url;
+          stepLog.summary = `Відкрито ${page.title.slice(0, 60)}`;
+          resultPayload = {
+            url: page.url,
+            title: page.title,
+            textContent: page.textContent.slice(0, 5000),
+            links: page.links.slice(0, 12),
+          };
+        } else if (callName === 'github_search') {
+          const query = String(args.query ?? '');
+          const repos = await searchGithubRepos(query, resolveRoomGithubToken(room));
+          stepLog.status = 'done';
+          stepLog.summary = `GitHub пошук "${query}": ${repos.length} репозиторіїв`;
+          resultPayload = { repos };
+        } else if (callName === 'github_read') {
+          const repoSlug = String(args.repo ?? room.githubRepo ?? '');
+          const filePath = String(args.path ?? '');
+          const branch = typeof args.branch === 'string' ? args.branch : room.githubBranch || 'main';
+          const file = await readGithubFile(repoSlug, filePath, branch, resolveRoomGithubToken(room));
+          stepLog.status = 'done';
+          stepLog.path = `${repoSlug}:${file.path}`;
+          stepLog.url = file.htmlUrl;
+          stepLog.summary = `Прочитано з GitHub ${repoSlug}/${file.path}`;
+          resultPayload = { ...file, content: file.content.slice(0, 6000) };
+        } else if (callName === 'github_write') {
+          const repoSlug = String(args.repo ?? room.githubRepo ?? '');
+          const filePath = String(args.path ?? '');
+          const content = String(args.content ?? '');
+          const message = String(args.message ?? `Оновлено ${filePath} через KodaBridge`);
+          const branch = typeof args.branch === 'string' ? args.branch : room.githubBranch || 'main';
+          const writeRes = await writeGithubFile(
+            repoSlug,
+            filePath,
+            content,
+            message,
+            branch,
+            resolveRoomGithubToken(room)
+          );
+          stepLog.status = 'done';
+          stepLog.path = `${repoSlug}:${writeRes.path}`;
+          stepLog.url = writeRes.htmlUrl;
+          stepLog.summary = `Закомічено в GitHub ${repoSlug}/${writeRes.path}`;
+          resultPayload = { ok: true, ...writeRes };
         } else {
           stepLog.status = 'error';
           stepLog.summary = `Невідомий інструмент: ${callName}`;
@@ -920,14 +1235,20 @@ async function runAiTurn(
   sourceDevice: DeviceRole,
   thinkingMode: 'fast' | 'deep',
   engineMode: AiEngineMode = 'auto',
-  requestedPersona: AiPersona = 'genius'
+  requestedPersona: AiPersona = 'genius',
+  attachments: StoredAttachment[] = []
 ): Promise<ChatMessage> {
+  const attachmentSummaries = attachments.map(toAttachmentSummary);
+  const { textContext: attachmentTextContext, inlineParts, hasMediaParts } =
+    buildAttachmentPromptContext(attachments);
+
   const userMessage: ChatMessage = {
     id: crypto.randomUUID(),
     role: 'user',
     text: userText,
     sourceDevice,
     timestamp: Date.now(),
+    ...(attachmentSummaries.length > 0 ? { attachments: attachmentSummaries } : {}),
   };
 
   room.messages = [...room.messages, userMessage].slice(-60);
@@ -967,21 +1288,28 @@ async function runAiTurn(
   }
 
   const contextParts = [
-    `Робоче середовище: ${room.workspaceName} (${room.workspaceSource}).`,
-    `Список файлів (${room.filePaths.length}): ${room.filePaths.slice(0, 60).join(', ')}`,
+    `Поточний ізольований проєкт: ${room.workspaceName} (${room.workspaceSource}, ID: ${room.activeProjectId}).`,
+    `Усі проєкти в кімнаті: ${Array.from(room.projects.values())
+      .map((p) => `${p.name} [${p.filePaths.length} файлів]`)
+      .join(', ')}.`,
+    room.githubRepo ? `Підключений GitHub репозиторій: ${room.githubRepo} (гілка ${room.githubBranch || 'main'}).` : '',
+    `Список файлів поточного проєкту (${room.filePaths.length}): ${room.filePaths.slice(0, 60).join(', ')}`,
     room.activeFilePath
       ? `Зараз відкритий файл: ${room.activeFilePath}`
       : 'Зараз жоден файл не відкритий.',
     `Команда надійшла з пристрою: ${sourceDevice === 'phone' ? 'Телефон' : 'ПК'}.`,
-  ];
+  ].filter(Boolean);
   if (preloadedSnippets.length > 0) {
     contextParts.push(`Прикріплений контекст коду:\n${preloadedSnippets.join('\n\n')}`);
+  }
+  if (attachmentTextContext) {
+    contextParts.push(`Матеріали, прикріплені користувачем до повідомлення:\n${attachmentTextContext}`);
   }
   const contextHeader = contextParts.join('\n');
 
   const openAiHistory: OpenAiChatMessage[] = room.messages
+    .filter((m) => !m.error && !m.archived)
     .slice(-8, -1)
-    .filter((m) => !m.error)
     .map((m) => ({
       role: m.role === 'user' ? 'user' : 'assistant',
       content: m.text,
@@ -1059,6 +1387,25 @@ async function runAiTurn(
 
   // Explicit offline zero-token mode
   if (engineMode === 'offline') {
+    if (attachments.length > 0) {
+      const summaryLines = attachments.map((att) => {
+        const kb = Math.max(1, Math.round(att.size / 1024));
+        if (att.kind === 'archive' && att.archiveEntries) {
+          const sample = att.archiveEntries.slice(0, 12).map((e) => `  - \`${e.path}\` (${e.size} Б)`).join('\n');
+          return `**Архів \`${att.name}\`** (${kb} КБ, файлів: ${att.archiveFileCount ?? att.archiveEntries.length}):\n${sample || '  - (порожній або без текстових файлів)'}`;
+        }
+        if (att.extractedText) {
+          const linesCount = att.extractedText.split('\n').length;
+          return `**Файл \`${att.name}\`** (${att.mimeType}, ${kb} КБ, ${linesCount} рядків):\n\`\`\`\n${att.extractedText.slice(0, 900)}${att.extractedText.length > 900 ? '\n...' : ''}\n\`\`\``;
+        }
+        return `**Медіа-файл \`${att.name}\`** (${att.mimeType}, ${kb} КБ) — локально прийнято; для візуального чи аудіо/відео-розбору перемкніть режим на «Хмара».`;
+      });
+      return finalizeAssistantReply(
+        `### Отримані матеріали (${attachments.length})\n${summaryLines.join('\n\n')}`,
+        'Локальний двигун (офлайн, без API)'
+      );
+    }
+
     const localResult = await runLocalCodeEngine(effectivePrompt, io);
     const memoryReply =
       explicitUserLearnings.length > 0
@@ -1073,8 +1420,11 @@ async function runAiTurn(
     );
   }
 
-  // Explicit Ollama on PC mode (or Auto when Ollama is available on PC Agent)
-  if (engineMode === 'ollama' || (engineMode === 'auto' && agentHost && room.ollamaModels.length > 0)) {
+  // Explicit Ollama on PC mode (or Auto when Ollama is available on PC Agent and no media binaries)
+  if (
+    engineMode === 'ollama' ||
+    (engineMode === 'auto' && !hasMediaParts && agentHost && room.ollamaModels.length > 0)
+  ) {
     if (agentHost) {
       try {
         const res = await runJsonToolLoop(
@@ -1127,6 +1477,42 @@ async function runAiTurn(
     }
   }
 
+  // When photos, videos, audio, or PDFs are attached, prioritize native multimodal Gemini first
+  const ai = engineMode === 'auto' ? getGeminiClient() : null;
+  if (engineMode === 'auto' && hasMediaParts) {
+    if (ai) {
+      try {
+        const res = await runGeminiToolLoop(
+          ai,
+          room,
+          effectivePrompt,
+          contextHeader,
+          sourceDevice,
+          thinkingMode,
+          memoryBlock,
+          knowledgeBlock,
+          inlineParts
+        );
+        const findings =
+          effectivePersona === 'security' || slashExpanded.command === '/review'
+            ? (await collectWorkspaceAuditFindings(room)).findings
+            : undefined;
+        return finalizeAssistantReply(res.text, 'Gemini (Multimodal)', res.toolSteps, res.editedPaths, findings);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Помилка аналізу медіафайлу';
+        return finalizeAssistantReply(
+          `Не вдалося обробити прикріплене медіа через Gemini: ${errMsg}`,
+          'Gemini (Multimodal)'
+        );
+      }
+    } else if (attachments.every((a) => !a.extractedText)) {
+      return finalizeAssistantReply(
+        'Файли фото, відео, аудіо або PDF успішно прикріплено, але для їх мультимодального аналізу на сервері потрібен GEMINI_API_KEY у **Settings > Secrets**. Текстові файли, код та `.zip` архіви аналізуються автоматично й без ключа.',
+        'KodaBridge'
+      );
+    }
+  }
+
   // Free Cloud Server (Kilo Free -> LLM7 -> Pollinations, zero tokens / zero API keys)
   if (engineMode === 'auto') {
     try {
@@ -1156,7 +1542,6 @@ async function runAiTurn(
   }
 
   // Gemini Free Tier with automatic retry & model fallback (if server key exists)
-  const ai = engineMode === 'auto' ? getGeminiClient() : null;
   if (ai) {
     try {
       const res = await runGeminiToolLoop(
@@ -1167,7 +1552,8 @@ async function runAiTurn(
         sourceDevice,
         thinkingMode,
         memoryBlock,
-        knowledgeBlock
+        knowledgeBlock,
+        inlineParts
       );
       const findings =
         effectivePersona === 'security' || slashExpanded.command === '/review'
@@ -1180,6 +1566,16 @@ async function runAiTurn(
   }
 
   // Final resilient fallback: Built-in Local Code Engine (zero tokens, always works)
+  if (attachments.length > 0) {
+    const unpackedInfo = attachments
+      .map((a) => `- **${a.name}** (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))} КБ)${a.archiveFileCount ? ` — ${a.archiveFileCount} файлів в архіві` : ''}`)
+      .join('\n');
+    return finalizeAssistantReply(
+      `Зовнішні сервери зараз перевантажені. Отримано вкладення:\n${unpackedInfo}\n\nСпробуйте повторити запит через кілька секунд або імпортуйте архів як окремий проєкт.`,
+      'Локальний двигун (без API)'
+    );
+  }
+
   const localFallback = await runLocalCodeEngine(effectivePrompt, io);
   return finalizeAssistantReply(
     `Зовнішні сервери зараз перевантажені, тому запит виконано локальним вбудованим двигуном (без токенів та API):\n\n${localFallback.text}`,
@@ -1355,7 +1751,7 @@ async function startServer() {
   app.get('/api/search/web', async (req, res) => {
     const q = String(req.query.q || '').trim();
     if (!q) {
-      res.json({ ok: true, results: [] });
+      res.json({ ok: true, answer: '', results: [] });
       return;
     }
     if (q.length > 150) {
@@ -1364,48 +1760,12 @@ async function startServer() {
     }
 
     try {
-      const ai = getGeminiClient();
-      if (ai) {
-        const resp = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: `Знайди в інтернеті свіжі дані та найкращу документацію за запитом: "${q}". Надай 3-4 корисних результати з назвою, описом та посиланнями у форматі JSON масиву об'єктів [{title, snippet, url}].`,
-          config: {
-            tools: [{ googleSearch: {} }],
-          },
-        });
-        const text = resp.text || '';
-        try {
-          const match = text.match(/\[\s*\{[\s\S]*\}\s*\]/);
-          if (match) {
-            const parsed = JSON.parse(match[0]);
-            res.json({ ok: true, results: parsed });
-            return;
-          }
-        } catch {
-          // Fallback to text summary
-        }
-        res.json({
-          ok: true,
-          results: [
-            {
-              title: `Результат пошуку: ${q}`,
-              snippet: text.slice(0, 400),
-            },
-          ],
-        });
-        return;
-      }
-
-      // Fallback response when no Gemini API key is configured
+      const result = await searchLiveWeb(q, getGeminiClient());
       res.json({
         ok: true,
-        results: [
-          {
-            title: `Веб-довідка для: ${q}`,
-            snippet: `За запитом "${q}" у проєкті KodaBridge використовується сучасна архітектура TypeScript, Vite, Tailwind CSS v4 та Node.js. Перевірте офіційну документацію на веб-ресурсах.`,
-            url: `https://www.google.com/search?q=${encodeURIComponent(q)}`,
-          },
-        ],
+        answer: result.answer,
+        results: result.sources,
+        mode: result.mode,
       });
     } catch (err) {
       res.status(500).json({
@@ -1413,6 +1773,393 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Помилка веб-пошуку',
       });
     }
+  });
+
+  app.get('/api/web/browse', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ ok: false, error: 'Вкажіть URL для перегляду' });
+      return;
+    }
+    try {
+      const page = await fetchAndParseWebpage(rawUrl);
+      res.json({ ok: true, page });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Не вдалося завантажити сторінку',
+      });
+    }
+  });
+
+  app.post('/api/rooms/:roomId/projects', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    saveActiveProjectState(room);
+
+    const rawName = sanitizeProjectName(String(req.body?.name || ''));
+    if (!rawName || rawName.length < 2) {
+      res.status(400).json({ error: 'Назва проєкту має містити щонайменше 2 символи' });
+      return;
+    }
+    const rawTpl = req.body?.template;
+    const template: 'empty' | 'ts-app' | 'api' =
+      rawTpl === 'empty' || rawTpl === 'api' ? rawTpl : 'ts-app';
+
+    const created = createNewProjectInMap(room.projects, rawName, template);
+    loadActiveProjectState(room, created);
+    broadcastState(room);
+    res.json({ ok: true, projectId: created.id, snapshot: getRoomSnapshot(room) });
+  });
+
+  app.post('/api/rooms/:roomId/projects/:projectId/select', async (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    saveActiveProjectState(room);
+
+    const target = room.projects.get(req.params.projectId);
+    if (!target) {
+      res.status(404).json({ error: 'Проєкт не знайдено' });
+      return;
+    }
+    loadActiveProjectState(room, target);
+
+    const requestedFile = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
+    if (requestedFile && isSafeRelativePath(requestedFile)) {
+      const safeFile = normalizeWorkspacePath(requestedFile);
+      try {
+        const loaded = await readRoomFile(room, safeFile);
+        room.activeFilePath = loaded.path;
+        room.activeFileContent = loaded.content;
+        room.activeFileSavedContent = loaded.content;
+        room.activeFileDirty = false;
+      } catch {
+        // Keep project's active file if requested file doesn't exist
+      }
+    }
+
+    broadcastState(room);
+    res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+  });
+
+  app.delete('/api/rooms/:roomId/projects/:projectId', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    saveActiveProjectState(room);
+
+    try {
+      const { nextActiveProjectId } = deleteProjectFromMap(
+        room.projects,
+        room.activeProjectId,
+        req.params.projectId
+      );
+      const nextProj = room.projects.get(nextActiveProjectId)!;
+      loadActiveProjectState(room, nextProj);
+      broadcastState(room);
+      res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Не вдалося видалити проєкт' });
+    }
+  });
+
+  app.get('/api/github/search', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const roomId = req.query.roomId ? formatPairingCode(String(req.query.roomId)) : '';
+    const room = isValidPairingCode(roomId) ? getOrCreateRoom(roomId) : null;
+    const token = room ? resolveRoomGithubToken(room) : process.env.GITHUB_TOKEN?.trim() || '';
+
+    if (!q) {
+      res.json({ ok: true, repos: [] });
+      return;
+    }
+    try {
+      const repos = await searchGithubRepos(q, token);
+      res.json({ ok: true, repos });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Помилка пошуку GitHub',
+      });
+    }
+  });
+
+  app.post('/api/github/connect', (req, res) => {
+    const roomId = formatPairingCode(String(req.body?.roomId || ''));
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    const repo = String(req.body?.repo || '').trim();
+    const branch = sanitizeGithubBranch(req.body?.branch);
+    const tokenProvided = typeof req.body?.token === 'string';
+    const token = tokenProvided ? String(req.body.token).trim() : '';
+
+    if (repo && !isValidGithubRepoSlug(repo)) {
+      res.status(400).json({ error: 'Невірний формат репозиторію (потрібно owner/repo)' });
+      return;
+    }
+
+    room.githubRepo = repo;
+    room.githubBranch = branch;
+    if (tokenProvided && token) {
+      room.githubToken = token;
+    } else if (req.body?.clearToken === true) {
+      room.githubToken = '';
+    }
+
+    const activeProj = room.projects.get(room.activeProjectId);
+    if (activeProj && activeProj.source === 'github' && repo) {
+      activeProj.githubRepo = repo;
+      activeProj.githubBranch = branch;
+    }
+
+    broadcastState(room);
+    res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+  });
+
+  app.post('/api/github/import', async (req, res) => {
+    const roomId = formatPairingCode(String(req.body?.roomId || ''));
+    const repo = String(req.body?.repo || '').trim();
+    const requestedBranch = req.body?.branch ? String(req.body.branch) : undefined;
+    const inlineToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    if (!isValidGithubRepoSlug(repo)) {
+      res.status(400).json({ error: 'Невірний формат репозиторію (потрібно owner/repo)' });
+      return;
+    }
+
+    const room = getOrCreateRoom(roomId);
+    if (inlineToken) {
+      room.githubToken = inlineToken;
+    }
+    const token = resolveRoomGithubToken(room);
+
+    try {
+      const imported = await fetchGithubRepoTree(repo, requestedBranch, token, 40);
+      saveActiveProjectState(room);
+
+      const projectId = `gh-${repo.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+      const repoProj = createProjectWorkspace({
+        id: projectId,
+        name: repo,
+        source: 'github',
+        files: imported.files,
+        githubRepo: repo,
+        githubBranch: imported.branch,
+      });
+
+      room.projects.set(repoProj.id, repoProj);
+      room.githubRepo = repo;
+      room.githubBranch = imported.branch;
+      loadActiveProjectState(room, repoProj);
+      broadcastState(room);
+
+      res.json({
+        ok: true,
+        importedCount: Object.keys(imported.files).length,
+        truncated: imported.truncated,
+        snapshot: getRoomSnapshot(room),
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Не вдалося імпортувати репозиторій з GitHub',
+      });
+    }
+  });
+
+  app.post('/api/github/commit', async (req, res) => {
+    const roomId = formatPairingCode(String(req.body?.roomId || ''));
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    const repo = String(req.body?.repo || room.githubRepo || '').trim();
+    const branch = sanitizeGithubBranch(req.body?.branch || room.githubBranch);
+    const filePath = String(req.body?.path || room.activeFilePath || '').trim();
+    const message = String(req.body?.message || `Оновлено ${filePath} через KodaBridge`).trim();
+    const inlineToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+
+    if (inlineToken) {
+      room.githubToken = inlineToken;
+    }
+
+    if (!isValidGithubRepoSlug(repo)) {
+      res.status(400).json({ error: 'Вкажіть коректний GitHub репозиторій (owner/repo)' });
+      return;
+    }
+    if (!filePath || !isSafeRelativePath(filePath)) {
+      res.status(400).json({ error: 'Некоректний шлях до файлу для коміту' });
+      return;
+    }
+
+    try {
+      let content = typeof req.body?.content === 'string' ? req.body.content : '';
+      if (!content) {
+        if (room.activeFilePath === filePath) {
+          content = room.activeFileContent;
+        } else {
+          content = (await readRoomFile(room, filePath)).content;
+        }
+      }
+      const result = await writeGithubFile(
+        repo,
+        filePath,
+        content,
+        message,
+        branch,
+        resolveRoomGithubToken(room)
+      );
+      room.githubRepo = repo;
+      room.githubBranch = branch;
+      broadcastState(room);
+      res.json({ ok: true, result, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Не вдалося зберегти файл у GitHub',
+      });
+    }
+  });
+
+  const uploadMiddleware = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: MAX_ATTACHMENT_BYTES,
+      files: MAX_ATTACHMENTS_PER_MESSAGE,
+    },
+  });
+
+  app.post('/api/rooms/:roomId/attachments', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+
+    uploadMiddleware.array('files', MAX_ATTACHMENTS_PER_MESSAGE)(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        const msg =
+          uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
+            ? 'Файл перевищує максимальний розмір 25 МБ'
+            : uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_COUNT'
+            ? `Можна прикріпити щонайбільше ${MAX_ATTACHMENTS_PER_MESSAGE} файлів за раз`
+            : 'Помилка завантаження файлу';
+        res.status(400).json({ error: msg });
+        return;
+      }
+
+      const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
+      if (uploadedFiles.length === 0) {
+        res.status(400).json({ error: 'Файли не вибрано' });
+        return;
+      }
+
+      const room = getOrCreateRoom(roomId);
+      const summaries = [];
+      for (const file of uploadedFiles) {
+        const processed = await processUploadedAttachment({
+          roomId,
+          originalName: file.originalname,
+          mimeType: file.mimetype,
+          buffer: file.buffer,
+        });
+        storeRoomAttachment(room, processed);
+        summaries.push(toAttachmentSummary(processed));
+      }
+
+      res.json({ ok: true, attachments: summaries });
+    });
+  });
+
+  app.get('/api/rooms/:roomId/attachments/:attachmentId', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    const att = room.attachments.get(String(req.params.attachmentId || ''));
+    if (!att) {
+      res.status(404).json({ error: 'Вкладення не знайдено або застаріло' });
+      return;
+    }
+
+    const encodedName = encodeURIComponent(att.name);
+    const forceDownload = req.query.download === '1';
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (!forceDownload && isSafeInlineServeMime(att.mimeType)) {
+      res.setHeader('Content-Type', att.mimeType);
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+    } else {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+    }
+    res.send(att.buffer);
+  });
+
+  app.delete('/api/rooms/:roomId/attachments/:attachmentId', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    room.attachments.delete(String(req.params.attachmentId || ''));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/rooms/:roomId/attachments/:attachmentId/import-project', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    const att = room.attachments.get(String(req.params.attachmentId || ''));
+    if (!att || att.kind !== 'archive' || !att.archiveFiles || Object.keys(att.archiveFiles).length === 0) {
+      res.status(400).json({ error: 'Архів не містить текстових файлів для імпорту в проєкт' });
+      return;
+    }
+
+    saveActiveProjectState(room);
+    const baseName = sanitizeProjectName(att.name.replace(/\.(zip|tar\.gz|tgz|tar|gz)$/i, '')) || 'archive-project';
+    const projectId = `arch-${Date.now().toString(36)}`;
+    const newProj = createProjectWorkspace({
+      id: projectId,
+      name: baseName,
+      source: 'sandbox',
+      files: att.archiveFiles,
+    });
+    room.projects.set(newProj.id, newProj);
+    loadActiveProjectState(room, newProj);
+    broadcastState(room);
+    res.json({
+      ok: true,
+      projectId: newProj.id,
+      fileCount: Object.keys(att.archiveFiles).length,
+      snapshot: getRoomSnapshot(room),
+    });
   });
 
   app.post('/api/ai/chat', async (req, res) => {
@@ -1423,7 +2170,10 @@ async function startServer() {
     }
 
     const roomId = formatPairingCode(String(req.body?.roomId || ''));
-    const message = String(req.body?.message || '').trim();
+    const rawMessage = String(req.body?.message || '').trim();
+    const attachmentIds: string[] = Array.isArray(req.body?.attachmentIds)
+      ? req.body.attachmentIds.filter((id: unknown): id is string => typeof id === 'string').slice(0, MAX_ATTACHMENTS_PER_MESSAGE)
+      : [];
     const sourceDevice: DeviceRole = req.body?.sourceDevice === 'phone' ? 'phone' : 'pc';
     const thinkingMode: 'fast' | 'deep' = req.body?.thinkingMode === 'deep' ? 'deep' : 'fast';
     const rawEngine = req.body?.engineMode;
@@ -1442,22 +2192,37 @@ async function startServer() {
       res.status(400).json({ error: 'Невірний код кімнати' });
       return;
     }
-    if (!message) {
-      res.status(400).json({ error: 'Повідомлення не може бути порожнім' });
+
+    const room = getOrCreateRoom(roomId);
+    const attachedRecords = attachmentIds
+      .map((id) => room.attachments.get(id))
+      .filter((item): item is StoredAttachment => Boolean(item));
+
+    if (!rawMessage && attachedRecords.length === 0) {
+      res.status(400).json({ error: 'Повідомлення або вкладення не може бути порожнім' });
       return;
     }
+    const message = rawMessage || 'Проаналізуй прикріплені матеріали та поясни деталі.';
+
     if (message.length > MAX_AI_PROMPT_CHARS) {
       res.status(400).json({ error: `Запит не може перевищувати ${MAX_AI_PROMPT_CHARS} символів` });
       return;
     }
 
-    const room = getOrCreateRoom(roomId);
     if (room.aiBusy) {
       res.status(409).json({ error: 'ШІ вже виконує попередній запит' });
       return;
     }
 
-    const reply = await runAiTurn(room, message, sourceDevice, thinkingMode, engineMode, persona);
+    const reply = await runAiTurn(
+      room,
+      message,
+      sourceDevice,
+      thinkingMode,
+      engineMode,
+      persona,
+      attachedRecords
+    );
     res.json({ message: reply, snapshot: getRoomSnapshot(room) });
   });
 
@@ -1598,18 +2363,278 @@ async function startServer() {
       return;
     }
     const room = getOrCreateRoom(roomId);
-    room.messages = room.messages.map((m) => ({ ...m, pinned: true }));
-    const newChatMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
-      role: 'assistant',
-      text: 'Привіт! Створено новий чат. Попередню розмову автоматично збережено в закладках. Чим можу допомогти?',
-      timestamp: Date.now(),
-      providerLabel: 'KodaBridge',
-      sourceDevice: 'pc',
-    };
-    room.messages = [newChatMsg];
+    const { nextSession } = startNewChatSession(
+      room.chatSessions,
+      room.activeChatSessionId,
+      room.messages,
+      room.workspaceName
+    );
+    room.activeChatSessionId = nextSession.id;
+    room.messages = [...nextSession.messages];
     broadcastState(room);
     res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+  });
+
+  app.post('/api/rooms/:roomId/chats/:sessionId/select', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    const targetSessionId = String(req.params.sessionId || '').trim();
+    try {
+      const target = switchChatSession(
+        room.chatSessions,
+        room.activeChatSessionId,
+        room.messages,
+        targetSessionId,
+        room.workspaceName
+      );
+      room.activeChatSessionId = target.id;
+      room.messages = [...target.messages];
+      broadcastState(room);
+      res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Сесію чату не знайдено',
+      });
+    }
+  });
+
+  app.delete('/api/rooms/:roomId/chats/:sessionId', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    const targetSessionId = String(req.params.sessionId || '').trim();
+    try {
+      syncActiveChatSession(room.chatSessions, room.activeChatSessionId, room.messages, room.workspaceName);
+      const { nextActiveSession } = deleteChatSession(
+        room.chatSessions,
+        room.activeChatSessionId,
+        targetSessionId,
+        room.workspaceName
+      );
+      room.activeChatSessionId = nextActiveSession.id;
+      room.messages = [...nextActiveSession.messages];
+      broadcastState(room);
+      res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Не вдалося видалити сесію чату',
+      });
+    }
+  });
+
+  async function executeKanbanTaskWithAi(
+    room: RoomSession,
+    taskId: string,
+    opts: {
+      sourceDevice: DeviceRole;
+      thinkingMode: 'fast' | 'deep';
+      engineMode: AiEngineMode;
+    }
+  ): Promise<{ task: KanbanTask; reply: ChatMessage }> {
+    const projectIdAtStart = room.activeProjectId;
+    const project = room.projects.get(projectIdAtStart);
+    const existingTask = (project?.tasks ?? room.tasks).find((t) => t.id === taskId);
+    if (!existingTask) {
+      throw new Error('Задачу не знайдено');
+    }
+
+    const markInProgress = updateKanbanTask(room.tasks, taskId, {
+      status: 'in_progress',
+      error: null,
+    });
+    room.tasks = markInProgress.tasks;
+    saveActiveProjectState(room);
+    broadcastState(room);
+
+    const prompt = buildTaskAiPrompt(markInProgress.task, room.workspaceName);
+    const reply = await runAiTurn(
+      room,
+      prompt,
+      opts.sourceDevice,
+      opts.thinkingMode,
+      opts.engineMode,
+      markInProgress.task.persona || 'genius'
+    );
+
+    const targetProject = room.projects.get(projectIdAtStart);
+    const baseTasks =
+      room.activeProjectId === projectIdAtStart
+        ? room.tasks
+        : targetProject?.tasks ?? room.tasks;
+
+    const nextStatus = resolvePostAiTaskStatus({
+      editedPaths: reply.editedPaths,
+      error: reply.error,
+    });
+    const summaryText = reply.text.replace(/\s+/g, ' ').trim().slice(0, 220);
+
+    const finalized = updateKanbanTask(baseTasks, taskId, {
+      status: nextStatus,
+      aiSummary: summaryText,
+      editedPaths: reply.editedPaths ?? [],
+      linkedMessageId: reply.id,
+      error: reply.error || null,
+    });
+
+    if (room.activeProjectId === projectIdAtStart) {
+      room.tasks = finalized.tasks;
+    } else if (targetProject) {
+      targetProject.tasks = finalized.tasks;
+    }
+    saveActiveProjectState(room);
+    broadcastState(room);
+
+    return { task: finalized.task, reply };
+  }
+
+  app.post('/api/rooms/:roomId/tasks', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    try {
+      const created = createKanbanTask(room.tasks, {
+        title: String(req.body?.title || ''),
+        description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+        priority: req.body?.priority,
+        status: req.body?.status,
+        targetFiles: req.body?.targetFiles,
+        persona: req.body?.persona,
+        createdBy: req.body?.createdBy === 'phone' ? 'phone' : 'pc',
+      });
+      room.tasks = created.tasks;
+      saveActiveProjectState(room);
+      broadcastState(room);
+      res.json({ ok: true, task: created.task, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Не вдалося створити задачу' });
+    }
+  });
+
+  app.patch('/api/rooms/:roomId/tasks/:taskId', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    try {
+      const updated = updateKanbanTask(room.tasks, String(req.params.taskId || ''), {
+        title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+        description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+        status: req.body?.status,
+        priority: req.body?.priority,
+        targetFiles: req.body?.targetFiles,
+        persona: req.body?.persona,
+      });
+      room.tasks = updated.tasks;
+      saveActiveProjectState(room);
+      broadcastState(room);
+      res.json({ ok: true, task: updated.task, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Не вдалося оновити задачу' });
+    }
+  });
+
+  app.delete('/api/rooms/:roomId/tasks/:taskId', (req, res) => {
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    try {
+      room.tasks = deleteKanbanTask(room.tasks, String(req.params.taskId || ''));
+      saveActiveProjectState(room);
+      broadcastState(room);
+      res.json({ ok: true, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Задачу не знайдено' });
+    }
+  });
+
+  app.post('/api/rooms/:roomId/tasks/run-next', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!allowAiRequest(clientIp)) {
+      res.status(429).json({ error: 'Забагато запитів. Зачекайте хвилину.' });
+      return;
+    }
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    if (room.aiBusy) {
+      res.status(409).json({ error: 'ШІ вже виконує іншу задачу або запит' });
+      return;
+    }
+    const nextTask = getNextQueuedTask(room.tasks);
+    if (!nextTask) {
+      res.status(400).json({ error: 'У черзі «До виконання» немає активних задач' });
+      return;
+    }
+
+    const sourceDevice: DeviceRole = req.body?.sourceDevice === 'phone' ? 'phone' : 'pc';
+    const thinkingMode: 'fast' | 'deep' = req.body?.thinkingMode === 'deep' ? 'deep' : 'fast';
+    const rawEngine = req.body?.engineMode;
+    const engineMode: AiEngineMode =
+      rawEngine === 'ollama' || rawEngine === 'offline' ? rawEngine : 'auto';
+
+    try {
+      const result = await executeKanbanTaskWithAi(room, nextTask.id, {
+        sourceDevice,
+        thinkingMode,
+        engineMode,
+      });
+      res.json({ ok: true, task: result.task, message: result.reply, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Помилка виконання задачі' });
+    }
+  });
+
+  app.post('/api/rooms/:roomId/tasks/:taskId/run', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!allowAiRequest(clientIp)) {
+      res.status(429).json({ error: 'Забагато запитів. Зачекайте хвилину.' });
+      return;
+    }
+    const roomId = formatPairingCode(req.params.roomId);
+    if (!isValidPairingCode(roomId)) {
+      res.status(400).json({ error: 'Невірний код кімнати' });
+      return;
+    }
+    const room = getOrCreateRoom(roomId);
+    if (room.aiBusy) {
+      res.status(409).json({ error: 'ШІ вже виконує іншу задачу або запит' });
+      return;
+    }
+
+    const sourceDevice: DeviceRole = req.body?.sourceDevice === 'phone' ? 'phone' : 'pc';
+    const thinkingMode: 'fast' | 'deep' = req.body?.thinkingMode === 'deep' ? 'deep' : 'fast';
+    const rawEngine = req.body?.engineMode;
+    const engineMode: AiEngineMode =
+      rawEngine === 'ollama' || rawEngine === 'offline' ? rawEngine : 'auto';
+
+    try {
+      const result = await executeKanbanTaskWithAi(room, String(req.params.taskId || ''), {
+        sourceDevice,
+        thinkingMode,
+        engineMode,
+      });
+      res.json({ ok: true, task: result.task, message: result.reply, snapshot: getRoomSnapshot(room) });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Задачу не знайдено' });
+    }
   });
 
   const server = http.createServer(app);
@@ -1671,9 +2696,19 @@ async function startServer() {
       }
 
       if (type === 'agent:ready' && role === 'pc-agent') {
-        room.workspaceSource = 'pc-agent';
-        room.workspaceName = sanitizeWsLabel(String(msg.workspaceName || ''), 'ПК-проєкт');
-        room.filePaths = sanitizeFilePathsList(msg.filePaths);
+        saveActiveProjectState(room);
+        const agentName = sanitizeWsLabel(String(msg.workspaceName || ''), 'ПК-проєкт');
+        const agentFiles = sanitizeFilePathsList(msg.filePaths);
+        const agentProj = createProjectWorkspace({
+          id: 'pc-agent-project',
+          name: `${agentName} (ПК-агент)`,
+          source: 'pc-agent',
+          files: {},
+        });
+        agentProj.filePaths = agentFiles;
+        room.projects.set(agentProj.id, agentProj);
+        loadActiveProjectState(room, agentProj);
+
         room.ollamaModels = Array.isArray(msg.ollamaModels)
           ? (msg.ollamaModels as unknown[])
               .filter((m): m is string => typeof m === 'string')
@@ -1703,42 +2738,57 @@ async function startServer() {
 
       if (type === 'pc:folder_mounted') {
         conn.hasLocalFolder = true;
-        room.workspaceSource = 'pc-browser';
-        room.workspaceName = sanitizeWsLabel(String(msg.workspaceName || ''), 'Папка ПК');
-        room.filePaths = sanitizeFilePathsList(msg.filePaths);
-        const firstPath = room.filePaths[0] ?? null;
-        room.activeFilePath = firstPath;
+        saveActiveProjectState(room);
+        const folderName = sanitizeWsLabel(String(msg.workspaceName || ''), 'Папка ПК');
+        const folderFiles = sanitizeFilePathsList(msg.filePaths);
         const rawFirst = String(msg.firstFileContent || '');
         const firstContent = isWithinByteLimit(rawFirst, MAX_FILE_BYTES) ? rawFirst : '';
-        room.activeFileContent = firstContent;
-        room.activeFileSavedContent = firstContent;
-        room.activeFileDirty = false;
-        room.pendingChanges = [];
+
+        const folderProj = createProjectWorkspace({
+          id: 'pc-browser-project',
+          name: `${folderName} (Папка ПК)`,
+          source: 'pc-browser',
+          files: {},
+        });
+        folderProj.filePaths = folderFiles;
+        folderProj.activeFilePath = folderFiles[0] ?? null;
+        folderProj.activeFileContent = firstContent;
+        folderProj.activeFileSavedContent = firstContent;
+
+        room.projects.set(folderProj.id, folderProj);
+        loadActiveProjectState(room, folderProj);
         broadcastState(room);
         return;
       }
 
       if (type === 'workspace:reset_sandbox') {
         conn.hasLocalFolder = false;
-        room.workspaceSource = 'sandbox';
-        room.workspaceName = 'starter-app (Пісочниця)';
-        room.sandboxFiles = createDemoWorkspace();
-        room.filePaths = Object.keys(room.sandboxFiles).sort();
-        const defPath = room.filePaths.includes('src/utils/math.ts')
-          ? 'src/utils/math.ts'
-          : room.filePaths[0] ?? null;
-        room.activeFilePath = defPath;
-        const defContent = defPath ? room.sandboxFiles[defPath] : '';
-        room.activeFileContent = defContent;
-        room.activeFileSavedContent = defContent;
-        room.activeFileDirty = false;
-        room.pendingChanges = [];
+        const starter = room.projects.get('starter-app') || createProjectWorkspace({
+          id: 'starter-app',
+          name: 'starter-app',
+          source: 'sandbox',
+          files: createDemoWorkspace(),
+        });
+        room.projects.set(starter.id, starter);
+        loadActiveProjectState(room, starter);
         broadcastState(room);
         return;
       }
 
       try {
+        const switchToProjectIfNeeded = () => {
+          const requestedProjectId = typeof msg.projectId === 'string' ? msg.projectId.trim() : '';
+          if (requestedProjectId && requestedProjectId !== room.activeProjectId) {
+            const targetProj = room.projects.get(requestedProjectId);
+            if (targetProj) {
+              saveActiveProjectState(room);
+              loadActiveProjectState(room, targetProj);
+            }
+          }
+        };
+
         if (type === 'file:open') {
+          switchToProjectIfNeeded();
           const targetPath = String(msg.path || '');
           if (!isSafeRelativePath(targetPath)) {
             throw new Error(`Неприпустимий шлях до файлу: ${targetPath}`);
@@ -1790,11 +2840,13 @@ async function startServer() {
           const author: 'pc' | 'phone' = role === 'phone' ? 'phone' : 'pc';
           await writeRoomFile(room, targetPath, content, author, `Збережено вручну (${author === 'phone' ? 'Телефон' : 'ПК'})`, false);
         } else if (type === 'file:create') {
+          switchToProjectIfNeeded();
           const targetPath = String(msg.path || '');
           const content = String(msg.content ?? '');
           const author: 'pc' | 'phone' = role === 'phone' ? 'phone' : 'pc';
           await writeRoomFile(room, targetPath, content, author, `Створено файл ${targetPath}`, true);
         } else if (type === 'file:delete') {
+          switchToProjectIfNeeded();
           const targetPath = String(msg.path || '');
           const author: 'pc' | 'phone' = role === 'phone' ? 'phone' : 'pc';
           await deleteRoomFile(room, targetPath, author, `Видалено файл ${targetPath}`);
@@ -1906,31 +2958,19 @@ async function startServer() {
         const anotherAgent = Array.from(room.clients.values()).some((c) => c.role === 'pc-agent');
         if (!anotherAgent) {
           room.ollamaModels = [];
-        }
-        if (!anotherAgent && room.workspaceSource === 'pc-agent') {
-          room.workspaceSource = 'sandbox';
-          room.workspaceName = 'starter-app (Пісочниця)';
-          room.filePaths = Object.keys(room.sandboxFiles).sort();
-          const defPath = room.filePaths[0] ?? null;
-          room.activeFilePath = defPath;
-          const defContent = defPath ? room.sandboxFiles[defPath] : '';
-          room.activeFileContent = defContent;
-          room.activeFileSavedContent = defContent;
-          room.activeFileDirty = false;
-          room.pendingChanges = [];
+          room.projects.delete('pc-agent-project');
+          if (room.activeProjectId === 'pc-agent-project' || room.workspaceSource === 'pc-agent') {
+            const fallback = room.projects.get('starter-app') || Array.from(room.projects.values())[0];
+            if (fallback) loadActiveProjectState(room, fallback);
+          }
         }
       }
-      if (role === 'pc' && conn.hasLocalFolder && room.workspaceSource === 'pc-browser') {
-        room.workspaceSource = 'sandbox';
-        room.workspaceName = 'starter-app (Пісочниця)';
-        room.filePaths = Object.keys(room.sandboxFiles).sort();
-        const defPath = room.filePaths[0] ?? null;
-        room.activeFilePath = defPath;
-        const defContent = defPath ? room.sandboxFiles[defPath] : '';
-        room.activeFileContent = defContent;
-        room.activeFileSavedContent = defContent;
-        room.activeFileDirty = false;
-        room.pendingChanges = [];
+      if (role === 'pc' && conn.hasLocalFolder) {
+        room.projects.delete('pc-browser-project');
+        if (room.activeProjectId === 'pc-browser-project' || room.workspaceSource === 'pc-browser') {
+          const fallback = room.projects.get('starter-app') || Array.from(room.projects.values())[0];
+          if (fallback) loadActiveProjectState(room, fallback);
+        }
       }
       broadcastState(room);
     });

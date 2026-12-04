@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createRateLimiter,
+  isPrivateOrReservedHostname,
   isWithinByteLimit,
   sanitizeFilePathsList,
   sanitizeHostHeader,
   sanitizeWsClientId,
   sanitizeWsLabel,
+  validateSafeExternalUrl,
 } from './serverSecurity.ts';
 
 test('sanitizeHostHeader blocks shell command injection and malformed hosts', () => {
@@ -47,3 +49,26 @@ test('isWithinByteLimit and createRateLimiter enforce resource caps', () => {
   assert.equal(allow('ip1', 300), false);
   assert.equal(allow('ip1', 1500), true);
 });
+
+test('SSRF guards allow public URLs and block private, loopback, metadata, and file schemes', () => {
+  assert.equal(isPrivateOrReservedHostname('example.com'), false);
+  assert.equal(isPrivateOrReservedHostname('docs.github.com'), false);
+
+  assert.equal(isPrivateOrReservedHostname('localhost'), true);
+  assert.equal(isPrivateOrReservedHostname('127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedHostname('169.254.169.254'), true);
+  assert.equal(isPrivateOrReservedHostname('10.0.0.5'), true);
+  assert.equal(isPrivateOrReservedHostname('172.16.10.1'), true);
+  assert.equal(isPrivateOrReservedHostname('192.168.1.1'), true);
+  assert.equal(isPrivateOrReservedHostname('::1'), true);
+  assert.equal(isPrivateOrReservedHostname('fc00::1'), true);
+  assert.equal(isPrivateOrReservedHostname('metadata.google.internal'), true);
+  assert.equal(isPrivateOrReservedHostname('0177.0.0.1'), true);
+
+  assert.equal(validateSafeExternalUrl('https://react.dev/reference/react').ok, true);
+  assert.equal(validateSafeExternalUrl('http://127.0.0.1:3000/api').ok, false);
+  assert.equal(validateSafeExternalUrl('http://169.254.169.254/latest/meta-data').ok, false);
+  assert.equal(validateSafeExternalUrl('file:///etc/passwd').ok, false);
+  assert.equal(validateSafeExternalUrl('https://user:pass@example.com').ok, false);
+});
+

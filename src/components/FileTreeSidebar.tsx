@@ -6,28 +6,43 @@ import {
   FileCode2,
   FilePlus2,
   Folder,
+  FolderGit2,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Loader2,
+  Package,
   Plus,
   Regex,
   Search,
   Trash2,
 } from 'lucide-react';
-import type { FileTreeNode, PendingFileChange, SearchMatch, WorkspaceSource } from '../shared/types';
+import type {
+  FileTreeNode,
+  PendingFileChange,
+  ProjectSummary,
+  SearchMatch,
+  WorkspaceSource,
+} from '../shared/types';
 import { buildFileTree, isSafeRelativePath } from '../shared/workspaceUtils';
 import { BUILTIN_CODE_SNIPPETS, type CodeSnippet } from '../utils/codeTools';
 
 interface FileTreeSidebarProps {
   workspaceName: string;
   workspaceSource: WorkspaceSource;
+  projects?: ProjectSummary[];
+  activeProjectId?: string;
   filePaths: string[];
   pendingChanges?: PendingFileChange[];
   activeFilePath: string | null;
-  onSelectFile: (path: string) => void;
-  onCreateFile: (path: string) => void;
-  onDeleteFile: (path: string) => void;
+  onSelectFile: (path: string, projectId?: string) => void;
+  onCreateFile: (path: string, projectId?: string) => void;
+  onDeleteFile: (path: string, projectId?: string) => void;
+  onSelectProject?: (projectId: string) => void;
+  onCreateProject?: (name: string, template: 'empty' | 'ts-app' | 'api') => Promise<boolean>;
+  onDeleteProject?: (projectId: string) => void;
   onOpenConnect: () => void;
+  onOpenGithub?: () => void;
   onSearchProject: (
     query: string,
     useRegex?: boolean
@@ -53,21 +68,31 @@ function loadCustomSnippets(): CodeSnippet[] {
 export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
   workspaceName,
   workspaceSource,
+  projects = [],
+  activeProjectId,
   filePaths,
   pendingChanges = [],
   activeFilePath,
   onSelectFile,
   onCreateFile,
   onDeleteFile,
+  onSelectProject,
+  onCreateProject,
+  onDeleteProject,
   onOpenConnect,
+  onOpenGithub,
   onSearchProject,
   onInsertSnippet,
 }) => {
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('files');
   const [search, setSearch] = useState('');
-  const [creating, setCreating] = useState(false);
+  const [creatingForProjectId, setCreatingForProjectId] = useState<string | null>(null);
   const [newFilePath, setNewFilePath] = useState('');
   const [newFileError, setNewFileError] = useState<string | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectTemplate, setNewProjectTemplate] = useState<'ts-app' | 'api' | 'empty'>('ts-app');
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(new Set());
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
 
   // Global cross-file search state
@@ -93,6 +118,18 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
     }
   }, [customSnippets]);
 
+  const resolvedActiveProjectId = activeProjectId || projects[0]?.id || 'default';
+
+  useEffect(() => {
+    if (!resolvedActiveProjectId) return;
+    setCollapsedProjects((prev) => {
+      if (!prev.has(resolvedActiveProjectId)) return prev;
+      const next = new Set(prev);
+      next.delete(resolvedActiveProjectId);
+      return next;
+    });
+  }, [resolvedActiveProjectId]);
+
   const pendingByPath = useMemo(() => {
     const map = new Map<string, PendingFileChange>();
     for (const p of pendingChanges) {
@@ -101,45 +138,87 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
     return map;
   }, [pendingChanges]);
 
-  const allPaths = useMemo(() => {
-    const set = new Set(filePaths);
-    for (const p of pendingChanges) {
-      set.add(p.path);
-    }
-    return Array.from(set).sort();
-  }, [filePaths, pendingChanges]);
+  const projectTrees = useMemo(() => {
+    const baseProjects: ProjectSummary[] =
+      projects.length > 0
+        ? projects
+        : [
+            {
+              id: resolvedActiveProjectId,
+              name: workspaceName,
+              source: workspaceSource,
+              fileCount: filePaths.length,
+              filePaths,
+            },
+          ];
 
-  const filteredPaths = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return allPaths;
-    return allPaths.filter((p) => p.toLowerCase().includes(q));
-  }, [allPaths, search]);
 
-  const tree = useMemo(() => buildFileTree(filteredPaths), [filteredPaths]);
+    return baseProjects
+      .map((proj) => {
+        const isCurrent = proj.id === resolvedActiveProjectId;
+        const pathSet = new Set<string>(
+          proj.filePaths && proj.filePaths.length > 0
+            ? proj.filePaths
+            : isCurrent
+            ? filePaths
+            : []
+        );
+        if (isCurrent) {
+          for (const p of filePaths) pathSet.add(p);
+          for (const p of pendingChanges) pathSet.add(p.path);
+        }
+        const sortedPaths = Array.from(pathSet).sort();
+        const filteredPaths = q
+          ? sortedPaths.filter((p) => p.toLowerCase().includes(q))
+          : sortedPaths;
+        const tree = buildFileTree(filteredPaths);
+        return {
+          project: proj,
+          isCurrent,
+          totalCount: sortedPaths.length,
+          filteredCount: filteredPaths.length,
+          tree,
+        };
+      })
+      .filter((entry) => !q || entry.filteredCount > 0 || entry.project.name.toLowerCase().includes(q));
+  }, [projects, resolvedActiveProjectId, workspaceName, workspaceSource, filePaths, pendingChanges, search]);
 
-  const toggleFolder = (folderPath: string) => {
-    setCollapsedFolders((prev) => {
+  const toggleProjectCollapse = (projectId: string) => {
+    setCollapsedProjects((prev) => {
       const next = new Set(prev);
-      if (next.has(folderPath)) {
-        next.delete(folderPath);
+      if (next.has(projectId)) {
+        next.delete(projectId);
       } else {
-        next.add(folderPath);
+        next.add(projectId);
       }
       return next;
     });
   };
 
-  const handleCreateSubmit = (e: React.FormEvent) => {
+  const toggleFolder = (scopedFolderKey: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(scopedFolderKey)) {
+        next.delete(scopedFolderKey);
+      } else {
+        next.add(scopedFolderKey);
+      }
+      return next;
+    });
+  };
+
+  const handleCreateSubmit = (e: React.FormEvent, targetProjectId: string) => {
     e.preventDefault();
     const trimmed = newFilePath.trim();
     if (!isSafeRelativePath(trimmed)) {
       setNewFileError('Вкажіть коректний відносний шлях, наприклад src/helpers.ts');
       return;
     }
-    onCreateFile(trimmed);
+    onCreateFile(trimmed, targetProjectId);
     setNewFilePath('');
     setNewFileError(null);
-    setCreating(false);
+    setCreatingForProjectId(null);
   };
 
   const handleProjectSearch = async (e: React.FormEvent) => {
@@ -179,25 +258,35 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
     setAddingSnippet(false);
   };
 
-  const sourceLabel =
-    workspaceSource === 'pc-agent'
-      ? 'ПК-агент'
-      : workspaceSource === 'pc-browser'
-      ? 'Папка ПК'
-      : 'Пісочниця';
+  const handleCreateProjectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newProjectName.trim();
+    if (!trimmed || !onCreateProject) return;
+    const ok = await onCreateProject(trimmed, newProjectTemplate);
+    if (ok) {
+      setNewProjectName('');
+      setCreatingProject(false);
+    }
+  };
 
-  const renderNode = (node: FileTreeNode, depth: number) => {
+  const renderNode = (
+    node: FileTreeNode,
+    depth: number,
+    projectId: string,
+    isActiveProject: boolean
+  ) => {
+    const scopedKey = `${projectId}::${node.path}`;
     if (node.type === 'folder') {
-      const isExpanded = search.trim().length > 0 || !collapsedFolders.has(node.path);
+      const isExpanded = search.trim().length > 0 || !collapsedFolders.has(scopedKey);
       return (
-        <div key={node.path}>
+        <div key={scopedKey}>
           <button
             type="button"
-            onClick={() => toggleFolder(node.path)}
+            onClick={() => toggleFolder(scopedKey)}
             aria-expanded={isExpanded}
             aria-label={`Папка ${node.name}`}
-            style={{ paddingLeft: `${depth * 14 + 10}px` }}
-            className="w-full flex items-center gap-1.5 py-2 lg:py-1.5 pr-2 text-left text-sm text-[var(--kb-text-body)] hover:bg-[var(--kb-elevated)] rounded-md transition-colors cursor-pointer min-h-[40px] lg:min-h-[32px]"
+            style={{ paddingLeft: `${depth * 12 + 6}px` }}
+            className="w-full flex items-center gap-1.5 py-1.5 lg:py-1 pr-2 text-left text-xs text-[var(--kb-text-body)] hover:bg-[var(--kb-elevated)] rounded-md transition-colors cursor-pointer min-h-[36px] lg:min-h-[28px]"
           >
             {isExpanded ? (
               <ChevronDown className="w-3.5 h-3.5 text-[var(--kb-text-muted)] shrink-0" />
@@ -205,19 +294,19 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
               <ChevronRight className="w-3.5 h-3.5 text-[var(--kb-text-muted)] shrink-0" />
             )}
             {isExpanded ? (
-              <FolderOpen className="w-4 h-4 text-[var(--kb-accent-text)] shrink-0" />
+              <FolderOpen className="w-3.5 h-3.5 text-[var(--kb-accent-text)] shrink-0" />
             ) : (
-              <Folder className="w-4 h-4 text-[var(--kb-text-muted)] shrink-0" />
+              <Folder className="w-3.5 h-3.5 text-[var(--kb-text-muted)] shrink-0" />
             )}
-            <span className="truncate">{node.name}</span>
+            <span className="truncate font-medium">{node.name}</span>
           </button>
-          {isExpanded && node.children?.map((child) => renderNode(child, depth + 1))}
+          {isExpanded && node.children?.map((child) => renderNode(child, depth + 1, projectId, isActiveProject))}
         </div>
       );
     }
 
-    const isActive = activeFilePath === node.path;
-    const pending = pendingByPath.get(node.path);
+    const isActiveFile = isActiveProject && activeFilePath === node.path;
+    const pending = isActiveProject ? pendingByPath.get(node.path) : undefined;
     const pendingMark =
       pending?.action === 'create'
         ? { label: '+', color: 'text-[var(--kb-success)]' }
@@ -229,27 +318,27 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
 
     return (
       <div
-        key={node.path}
+        key={scopedKey}
         className={`group flex items-center justify-between rounded-md transition-colors ${
-          isActive
+          isActiveFile
             ? 'bg-[var(--kb-accent-soft)] text-[var(--kb-text)]'
             : 'text-[var(--kb-text-body)] hover:bg-[var(--kb-elevated)]'
         }`}
       >
         <button
           type="button"
-          onClick={() => onSelectFile(node.path)}
-          aria-label={`Відкрити файл ${node.path}`}
-          aria-current={isActive ? 'page' : undefined}
-          style={{ paddingLeft: `${depth * 14 + 24}px` }}
-          className="flex-1 min-w-0 flex items-center gap-2 py-2 lg:py-1.5 pr-2 text-left text-sm cursor-pointer min-h-[40px] lg:min-h-[32px]"
+          onClick={() => onSelectFile(node.path, projectId)}
+          aria-label={`Відкрити файл ${node.path} у проєкті ${projectId}`}
+          aria-current={isActiveFile ? 'page' : undefined}
+          style={{ paddingLeft: `${depth * 12 + 20}px` }}
+          className="flex-1 min-w-0 flex items-center gap-1.5 py-1.5 lg:py-1 pr-2 text-left text-xs cursor-pointer min-h-[36px] lg:min-h-[28px]"
         >
           <FileCode2
-            className={`w-4 h-4 shrink-0 ${
-              isActive ? 'text-[var(--kb-accent-text)]' : 'text-[var(--kb-text-muted)]'
+            className={`w-3.5 h-3.5 shrink-0 ${
+              isActiveFile ? 'text-[var(--kb-accent-text)]' : 'text-[var(--kb-text-muted)]'
             }`}
           />
-          <span className="truncate font-mono text-[13px]">{node.name}</span>
+          <span className="truncate font-mono text-[12px]">{node.name}</span>
           {pendingMark && (
             <span
               title="Очікує підтвердження змін"
@@ -261,11 +350,11 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => onDeleteFile(node.path)}
-          aria-label={`Видалити файл ${node.path}`}
-          className="opacity-70 lg:opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 mr-1 text-[var(--kb-text-muted)] hover:text-[var(--kb-danger)] transition-opacity cursor-pointer"
+          onClick={() => onDeleteFile(node.path, projectId)}
+          aria-label={`Видалити файл ${node.path} з проєкту ${projectId}`}
+          className="opacity-70 lg:opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 mr-1 text-[var(--kb-text-muted)] hover:text-[var(--kb-danger)] transition-opacity cursor-pointer"
         >
-          <Trash2 className="w-3.5 h-3.5" />
+          <Trash2 className="w-3 h-3" />
         </button>
       </div>
     );
@@ -275,35 +364,88 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
 
   return (
     <aside
-      aria-label="Файли проєкту"
+      aria-label="Проєкти та файли"
       className="flex flex-col h-full bg-[var(--kb-surface)] border-r border-[var(--kb-border)]"
     >
       <div className="p-3 border-b border-[var(--kb-border)] space-y-2.5">
+        {/* Multi-Project Explorer Header */}
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--kb-text-muted)]">
-              <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              <span>{sourceLabel}</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{filePaths.length} ф.</span>
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--kb-text-muted)]">
+              Проєкти ({projects.length || 1})
             </div>
-            <h2 className="text-sm font-semibold text-[var(--kb-text)] truncate mt-0.5">
-              {workspaceName}
+            <h2 className="text-xs font-medium text-[var(--kb-text)] truncate mt-0.5">
+              Активний: <span className="font-semibold text-[var(--kb-accent-text)]">{workspaceName}</span>
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setSidebarTab('files');
-              setCreating((v) => !v);
-              setNewFileError(null);
-            }}
-            aria-label="Створити новий файл"
-            className="p-2 rounded-md border border-[var(--kb-border)] text-[var(--kb-text-body)] hover:bg-[var(--kb-elevated)] transition-colors shrink-0 cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center"
-          >
-            <FilePlus2 className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {onCreateProject && (
+              <button
+                type="button"
+                onClick={() => setCreatingProject((v) => !v)}
+                aria-label="Створити новий проєкт"
+                title="Новий ізольований проєкт"
+                className="px-2 py-1 rounded-md border border-[var(--kb-border)] text-[11px] font-medium text-[var(--kb-text-body)] hover:bg-[var(--kb-elevated)] transition-colors cursor-pointer min-h-[32px] flex items-center gap-1"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-[var(--kb-accent-text)]" />
+                <span>Проєкт</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarTab('files');
+                setCreatingForProjectId((cur) =>
+                  cur === resolvedActiveProjectId ? null : resolvedActiveProjectId
+                );
+                setNewFilePath('');
+                setNewFileError(null);
+              }}
+              aria-label="Створити новий файл"
+              title="Новий файл в активному проєкті"
+              className="p-1.5 rounded-md border border-[var(--kb-border)] text-[var(--kb-text-body)] hover:bg-[var(--kb-elevated)] transition-colors cursor-pointer min-h-[32px] min-w-[32px] flex items-center justify-center"
+            >
+              <FilePlus2 className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
+        {creatingProject && onCreateProject && (
+          <form
+            onSubmit={handleCreateProjectSubmit}
+            className="p-2 rounded-lg bg-[var(--kb-bg)] border border-[var(--kb-border)] space-y-1.5"
+          >
+            <input
+              type="text"
+              value={newProjectName}
+              onChange={(e) => setNewProjectName(e.target.value)}
+              placeholder="Назва проєкту (напр. shop-bot)"
+              aria-label="Назва нового проєкту"
+              className="w-full px-2 py-1 text-xs bg-[var(--kb-surface)] border border-[var(--kb-border)] focus:border-[var(--kb-accent)] rounded text-[var(--kb-text)] outline-none"
+            />
+            <div className="flex items-center gap-1.5">
+              <select
+                value={newProjectTemplate}
+                onChange={(e) =>
+                  setNewProjectTemplate(e.target.value as 'ts-app' | 'api' | 'empty')
+                }
+                aria-label="Шаблон проєкту"
+                className="flex-1 px-2 py-1 text-[11px] bg-[var(--kb-surface)] border border-[var(--kb-border)] rounded text-[var(--kb-text)] outline-none"
+              >
+                <option value="ts-app">TypeScript App</option>
+                <option value="api">Node API</option>
+                <option value="empty">Порожній</option>
+              </select>
+              <button
+                type="submit"
+                disabled={!newProjectName.trim()}
+                className="px-2.5 py-1 text-[11px] font-semibold bg-[var(--kb-accent)] text-[var(--kb-on-accent)] rounded disabled:opacity-40 cursor-pointer"
+              >
+                Створити
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* Sidebar Mode Switcher: Files / Search / Snippets */}
         <div
@@ -352,69 +494,31 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
           </button>
         </div>
 
-        {sidebarTab === 'files' && creating && (
-          <form onSubmit={handleCreateSubmit} className="space-y-1.5 pt-1">
-            <label htmlFor="new-file-path" className="sr-only">
-              Шлях нового файлу
-            </label>
-            <input
-              id="new-file-path"
-              type="text"
-              value={newFilePath}
-              onChange={(e) => {
-                setNewFilePath(e.target.value);
-                if (newFileError) setNewFileError(null);
-              }}
-              placeholder="Напр.: src/utils/helper.ts"
-              className="w-full px-2.5 py-1.5 text-xs font-mono bg-[var(--kb-bg)] border border-[var(--kb-border)] focus:border-[var(--kb-accent)] rounded-md text-[var(--kb-text)] outline-none"
-            />
-            {newFileError && <p className="text-xs text-[var(--kb-danger)]">{newFileError}</p>}
-            <div className="flex items-center gap-2">
-              <button
-                type="submit"
-                className="flex-1 px-2.5 py-1.5 text-xs font-semibold bg-[var(--kb-accent)] hover:bg-[var(--kb-accent-hover)] text-[var(--kb-on-accent)] rounded-md cursor-pointer"
-              >
-                Створити
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCreating(false);
-                  setNewFileError(null);
-                }}
-                className="px-2.5 py-1.5 text-xs text-[var(--kb-text-muted)] hover:text-[var(--kb-text)] rounded-md cursor-pointer"
-              >
-                Скасувати
-              </button>
-            </div>
-          </form>
-        )}
-
         {sidebarTab === 'files' && (
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--kb-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <label htmlFor="file-search-input" className="sr-only">
-              Фільтр файлів за назвою
+              Фільтр файлів у всіх проєктах
             </label>
             <input
               id="file-search-input"
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Фільтр файлів..."
+              placeholder="Фільтр файлів по проєктах..."
               className="w-full pl-8 pr-3 py-1.5 text-xs bg-[var(--kb-bg)] border border-[var(--kb-border)] focus:border-[var(--kb-accent)] rounded-md text-[var(--kb-text)] placeholder:text-[var(--kb-text-muted)] outline-none"
             />
           </div>
         )}
       </div>
 
-      {/* Tab Body */}
+      {/* Multi-Project Explorer Body */}
       {sidebarTab === 'files' && (
-        <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-          {tree.length === 0 ? (
+        <div data-testid="multi-project-tree" className="flex-1 overflow-y-auto p-2 space-y-2">
+          {projectTrees.length === 0 ? (
             <div className="px-3 py-6 text-center space-y-2">
               <p className="text-xs text-[var(--kb-text-muted)]">
-                {search.trim() ? 'Файлів за запитом не знайдено' : 'Папка порожня'}
+                {search.trim() ? 'Файлів за запитом не знайдено' : 'Немає доступних проєктів'}
               </p>
               {workspaceSource === 'sandbox' && !search.trim() && (
                 <button
@@ -427,7 +531,177 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
               )}
             </div>
           ) : (
-            tree.map((node) => renderNode(node, 0))
+            projectTrees.map(({ project: proj, isCurrent, totalCount, tree: projTree }) => {
+              const isExpanded = search.trim().length > 0 || !collapsedProjects.has(proj.id);
+              const isCreatingHere = creatingForProjectId === proj.id;
+              const ProjectIcon =
+                proj.source === 'github'
+                  ? FolderGit2
+                  : proj.source === 'pc-browser' || proj.source === 'pc-agent'
+                  ? HardDrive
+                  : Package;
+
+              return (
+                <section
+                  key={proj.id}
+                  data-testid={`project-folder-${proj.id}`}
+                  className={`rounded-lg border transition-colors ${
+                    isCurrent
+                      ? 'border-[var(--kb-accent-border)] bg-[var(--kb-bg)]/70'
+                      : 'border-[var(--kb-border)] bg-[var(--kb-bg)]/35'
+                  }`}
+                >
+                  {/* Top-Level Project Folder Header */}
+                  <div
+                    className={`flex items-center gap-1 px-1.5 py-1.5 rounded-t-lg ${
+                      isCurrent ? 'bg-[var(--kb-accent-soft)]/55' : 'hover:bg-[var(--kb-elevated)]/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleProjectCollapse(proj.id)}
+                      aria-expanded={isExpanded}
+                      aria-label={`${isExpanded ? 'Згорнути' : 'Розгорнути'} проєкт ${proj.name}`}
+                      className="p-1 text-[var(--kb-text-muted)] hover:text-[var(--kb-text)] rounded cursor-pointer shrink-0"
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (collapsedProjects.has(proj.id)) {
+                          toggleProjectCollapse(proj.id);
+                        }
+                        if (!isCurrent && onSelectProject) {
+                          onSelectProject(proj.id);
+                        }
+                      }}
+                      data-testid={`project-tab-${proj.id}`}
+                      aria-current={isCurrent ? 'true' : undefined}
+                      className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer py-0.5"
+                    >
+                      <ProjectIcon
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isCurrent ? 'text-[var(--kb-accent-text)]' : 'text-[var(--kb-text-muted)]'
+                        }`}
+                      />
+                      <span
+                        className={`text-xs font-semibold truncate ${
+                          isCurrent ? 'text-[var(--kb-text)]' : 'text-[var(--kb-text-body)]'
+                        }`}
+                      >
+                        {proj.name}
+                      </span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-[var(--kb-elevated)] text-[var(--kb-text-muted)] shrink-0 tabular-nums">
+                        {totalCount}
+                      </span>
+                      {isCurrent && (
+                        <span
+                          title="Активний проєкт"
+                          className="w-1.5 h-1.5 rounded-full bg-[var(--kb-accent)] shrink-0"
+                        />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (collapsedProjects.has(proj.id)) {
+                          toggleProjectCollapse(proj.id);
+                        }
+                        setCreatingForProjectId((cur) => (cur === proj.id ? null : proj.id));
+                        setNewFilePath('');
+                        setNewFileError(null);
+                      }}
+                      aria-label={`Новий файл у проєкті ${proj.name}`}
+                      title={`Створити файл у ${proj.name}`}
+                      className="p-1 text-[var(--kb-text-muted)] hover:text-[var(--kb-accent-text)] rounded cursor-pointer shrink-0"
+                    >
+                      <FilePlus2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    {projects.length > 1 && onDeleteProject && proj.source === 'sandbox' && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteProject(proj.id)}
+                        aria-label={`Видалити проєкт ${proj.name}`}
+                        title="Видалити проєкт"
+                        className="p-1 text-[var(--kb-text-muted)] hover:text-[var(--kb-danger)] rounded cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Inline File Creation inside Specific Project */}
+                  {isCreatingHere && (
+                    <form
+                      onSubmit={(e) => handleCreateSubmit(e, proj.id)}
+                      className="px-2 py-2 border-t border-[var(--kb-border-subtle)] bg-[var(--kb-surface)] space-y-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={newFilePath}
+                        onChange={(e) => {
+                          setNewFilePath(e.target.value);
+                          if (newFileError) setNewFileError(null);
+                        }}
+                        placeholder={`Файл у ${proj.name}: src/app.ts`}
+                        aria-label={`Шлях нового файлу у ${proj.name}`}
+                        className="w-full px-2 py-1 text-xs font-mono bg-[var(--kb-bg)] border border-[var(--kb-border)] focus:border-[var(--kb-accent)] rounded text-[var(--kb-text)] outline-none"
+                      />
+                      {newFileError && <p className="text-[11px] text-[var(--kb-danger)]">{newFileError}</p>}
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="submit"
+                          className="flex-1 px-2 py-1 text-[11px] font-semibold bg-[var(--kb-accent)] text-[var(--kb-on-accent)] rounded cursor-pointer"
+                        >
+                          Створити
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreatingForProjectId(null);
+                            setNewFileError(null);
+                          }}
+                          className="px-2 py-1 text-[11px] text-[var(--kb-text-muted)] hover:text-[var(--kb-text)] rounded cursor-pointer"
+                        >
+                          Скасувати
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* Nested File Tree belonging exclusively to this Project */}
+                  {isExpanded && (
+                    <div className="px-1.5 py-1.5 border-t border-[var(--kb-border-subtle)] space-y-0.5">
+                      {projTree.length === 0 ? (
+                        <div className="px-2 py-2 text-[11px] text-[var(--kb-text-muted)] flex items-center justify-between gap-2">
+                          <span>Проєкт порожній</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreatingForProjectId(proj.id);
+                              setNewFilePath('src/index.ts');
+                            }}
+                            className="text-[var(--kb-accent-text)] hover:underline cursor-pointer"
+                          >
+                            + Додати файл
+                          </button>
+                        </div>
+                      ) : (
+                        projTree.map((node) => renderNode(node, 0, proj.id, isCurrent))
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })
           )}
         </div>
       )}
@@ -604,15 +878,28 @@ export const FileTreeSidebar: React.FC<FileTreeSidebarProps> = ({
         </div>
       )}
 
-      {workspaceSource === 'sandbox' && (
-        <div className="p-3 border-t border-[var(--kb-border)]">
-          <button
-            type="button"
-            onClick={onOpenConnect}
-            className="w-full py-2 px-3 text-xs font-medium text-[var(--kb-text-body)] bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] rounded-lg transition-colors cursor-pointer"
-          >
-            Відкрити папку з мого ПК
-          </button>
+      {(workspaceSource === 'sandbox' || onOpenGithub) && (
+        <div className="p-2.5 border-t border-[var(--kb-border)] flex items-center gap-1.5">
+          {workspaceSource === 'sandbox' && (
+            <button
+              type="button"
+              onClick={onOpenConnect}
+              className="flex-1 py-1.5 px-2.5 text-xs font-medium text-[var(--kb-text-body)] bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] rounded-lg transition-colors cursor-pointer truncate"
+            >
+              Папка ПК
+            </button>
+          )}
+          {onOpenGithub && (
+            <button
+              type="button"
+              onClick={onOpenGithub}
+              data-testid="sidebar-github-btn"
+              className="flex-1 py-1.5 px-2.5 text-xs font-medium text-[var(--kb-accent-text)] bg-[var(--kb-accent-soft)] hover:opacity-90 border border-[var(--kb-accent-border)] rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5 truncate"
+            >
+              <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+              <span>GitHub</span>
+            </button>
+          )}
         </div>
       )}
     </aside>

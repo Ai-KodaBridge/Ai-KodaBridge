@@ -8,8 +8,11 @@ import {
   extractMentionedFilesFromPrompt,
   formatPairingCode,
   isSafeRelativePath,
+  isValidGithubRepoSlug,
   isValidPairingCode,
   normalizeWorkspacePath,
+  sanitizeGithubBranch,
+  sanitizeProjectName,
   searchWorkspaceFiles,
 } from './workspaceUtils';
 
@@ -93,3 +96,18 @@ test('expandSlashCommand expands /review, /test, and /arch with personas', () =>
   assert.equal(normal.command, null);
   assert.equal(normal.text, 'Привіт як справи');
 });
+
+test('isValidGithubRepoSlug, sanitizeGithubBranch, and sanitizeProjectName enforce safe inputs', () => {
+  assert.equal(isValidGithubRepoSlug('facebook/react'), true);
+  assert.equal(isValidGithubRepoSlug('my-org_1/repo.name-2'), true);
+  assert.equal(isValidGithubRepoSlug('../evil/repo'), false);
+  assert.equal(isValidGithubRepoSlug('onlyowner'), false);
+  assert.equal(isValidGithubRepoSlug('owner/repo/extra'), false);
+
+  assert.equal(sanitizeGithubBranch('feature/new-ui'), 'feature/new-ui');
+  assert.equal(sanitizeGithubBranch('../bad'), 'main');
+  assert.equal(sanitizeGithubBranch(''), 'main');
+
+  assert.equal(sanitizeProjectName('  My\n<App>  '), 'My App');
+});
+

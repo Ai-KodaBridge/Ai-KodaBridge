@@ -7,11 +7,19 @@ import {
   Check,
   CheckCircle2,
   Download,
+  FileArchive,
+  FileCode2,
   FileDiff,
+  FileText,
+  History,
+  Image as ImageIcon,
   Loader2,
+  MessageSquare,
   Mic,
   MicOff,
   Monitor,
+  Music,
+  Paperclip,
   Plus,
   QrCode,
   Send,
@@ -21,6 +29,9 @@ import {
   Sparkles,
   ThumbsDown,
   ThumbsUp,
+  Trash2,
+  Upload,
+  Video,
   Wrench,
   X,
   XCircle,
@@ -28,16 +39,21 @@ import {
 import type {
   AiEngineMode,
   AiPersona,
+  ChatAttachmentSummary,
   ChatMessage,
+  ChatSessionSummary,
   ConnectedDevice,
   PendingFileChange,
   ToolStepLog,
 } from '../shared/types';
 import { PROMPT_TEMPLATES } from '../utils/codeTools';
+import { ChatAttachmentList, formatAttachmentSize } from './ChatAttachmentList';
 import { ChatMarkdown } from './ChatMarkdown';
 
 interface AiAssistantPanelProps {
   messages: ChatMessage[];
+  chatSessions?: ChatSessionSummary[];
+  activeChatSessionId?: string;
   aiBusy: boolean;
   liveToolSteps: ToolStepLog[];
   devices: ConnectedDevice[];
@@ -50,8 +66,12 @@ interface AiAssistantPanelProps {
     message: string,
     thinkingMode: 'fast' | 'deep',
     engineMode: AiEngineMode,
-    persona: AiPersona
+    persona: AiPersona,
+    attachmentIds?: string[]
   ) => void;
+  onUploadAttachments?: (files: File[]) => Promise<ChatAttachmentSummary[]>;
+  onDeleteAttachment?: (attachmentId: string) => void | Promise<void>;
+  onImportArchiveProject?: (attachmentId: string) => Promise<boolean> | void;
   onSendFeedback: (messageId: string, feedback: 'up' | 'down', correctionNote?: string) => void;
   onTogglePinMessage: (messageId: string) => void;
   onOpenFile: (path: string) => void;
@@ -63,6 +83,8 @@ interface AiAssistantPanelProps {
   onOpenMemory: () => void;
   onOpenAudit: () => void;
   onStartNewChat: () => void;
+  onSelectChatSession?: (sessionId: string) => void | Promise<boolean>;
+  onDeleteChatSession?: (sessionId: string) => void | Promise<boolean>;
 }
 
 interface SpeechRecognitionInstance {
@@ -92,8 +114,27 @@ const SLASH_COMMANDS = [
   { cmd: '/explain', desc: 'Пояснити призначення і логіку коду' },
 ];
 
+function formatSessionTime(ts: number): string {
+  try {
+    const d = new Date(ts);
+    const now = new Date();
+    const isSameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (isSameDay) {
+      return d.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
+    }
+    return d.toLocaleDateString('uk-UA', { day: '2-digit', month: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
 export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   messages,
+  chatSessions = [],
+  activeChatSessionId,
   aiBusy,
   liveToolSteps,
   devices,
@@ -103,6 +144,9 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   ollamaModels,
   memoryCount,
   onSendMessage,
+  onUploadAttachments,
+  onDeleteAttachment,
+  onImportArchiveProject,
   onSendFeedback,
   onTogglePinMessage,
   onOpenFile,
@@ -114,6 +158,8 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   onOpenMemory,
   onOpenAudit,
   onStartNewChat,
+  onSelectChatSession,
+  onDeleteChatSession,
 }) => {
   const [input, setInput] = useState('');
   const [engineMode, setEngineMode] = useState<AiEngineMode>('auto');
@@ -128,9 +174,16 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [showControls, setShowControls] = useState(false);
+  const [showSessions, setShowSessions] = useState(false);
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachmentSummary[]>([]);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragCounterRef = useRef(0);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
   useEffect(() => {
@@ -142,10 +195,22 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   const pcCount = devices.filter((d) => d.role === 'pc' || d.role === 'pc-agent').length;
   const phoneCount = devices.filter((d) => d.role === 'phone').length;
   const pinnedCount = useMemo(() => messages.filter((m) => m.pinned).length, [messages]);
+  const activeMessagesCount = useMemo(() => messages.filter((m) => !m.archived).length, [messages]);
   const visibleMessages = useMemo(
-    () => (onlyPinned ? messages.filter((m) => m.pinned) : messages),
+    () => (onlyPinned ? messages.filter((m) => m.pinned) : messages.filter((m) => !m.archived)),
     [messages, onlyPinned]
   );
+
+  const filteredSessions = useMemo(() => {
+    const q = sessionSearch.trim().toLowerCase();
+    if (!q) return chatSessions;
+    return chatSessions.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.preview.toLowerCase().includes(q) ||
+        (s.projectName ?? '').toLowerCase().includes(q)
+    );
+  }, [chatSessions, sessionSearch]);
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -244,14 +309,41 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
     }
   };
 
+  const handleFilesAdded = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (!files.length || !onUploadAttachments) return;
+    const remainingSlots = Math.max(0, 8 - pendingAttachments.length);
+    if (remainingSlots === 0) return;
+
+    setUploadingAttachments(true);
+    try {
+      const uploaded = await onUploadAttachments(files.slice(0, remainingSlots));
+      if (uploaded.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...uploaded].slice(0, 8));
+      }
+    } finally {
+      setUploadingAttachments(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleRemovePendingAttachment = (attId: string) => {
+    setPendingAttachments((prev) => prev.filter((item) => item.id !== attId));
+    onDeleteAttachment?.(attId);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || aiBusy) return;
+    if ((!input.trim() && pendingAttachments.length === 0) || aiBusy || uploadingAttachments) return;
     setForceSlashMenu(false);
     setForceMentionMenu(false);
     setOnlyPinned(false);
-    onSendMessage(input.trim(), thinkingMode, engineMode, persona);
+    const attIds = pendingAttachments.map((a) => a.id);
+    onSendMessage(input.trim(), thinkingMode, engineMode, persona, attIds);
     setInput('');
+    setPendingAttachments([]);
   };
 
   const starterCards = [
@@ -297,27 +389,91 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   return (
     <section
       aria-label="ШІ-помічник для коду"
-      className="flex flex-col h-full bg-[var(--kb-surface)] lg:border-l border-[var(--kb-border)]"
+      onDragEnter={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          dragCounterRef.current += 1;
+          setIsDraggingOver(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+          if (dragCounterRef.current === 0) setIsDraggingOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragCounterRef.current = 0;
+        setIsDraggingOver(false);
+        if (e.dataTransfer?.files?.length) {
+          void handleFilesAdded(e.dataTransfer.files);
+        }
+      }}
+      className="relative flex flex-col h-full bg-[var(--kb-surface)] lg:border-l border-[var(--kb-border)]"
     >
+      {isDraggingOver && (
+        <div
+          data-testid="chat-dropzone-overlay"
+          className="absolute inset-2 z-40 rounded-2xl border-2 border-dashed border-[var(--kb-accent)] bg-[var(--kb-bg)]/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 p-6 text-center pointer-events-none"
+        >
+          <Upload className="w-8 h-8 text-[var(--kb-accent-text)]" />
+          <p className="text-sm font-semibold text-[var(--kb-text)]">
+            Відпустіть файли, щоб передати їх ШІ
+          </p>
+          <p className="text-xs text-[var(--kb-text-muted)]">
+            Фото, відео, аудіо, документи, код або .zip / .tar.gz архіви
+          </p>
+        </div>
+      )}
       {/* Panel Header */}
-      <div className="px-4 py-2 border-b border-[var(--kb-border)] flex items-center justify-between gap-2">
+      <div className="px-3 py-2 border-b border-[var(--kb-border)] flex items-center justify-between gap-1.5 min-w-0">
         <div className="flex items-center gap-1.5 min-w-0">
-          <h2 className="text-sm font-semibold text-[var(--kb-text)] whitespace-nowrap">ШІ-помічник</h2>
-          <span className="text-[11px] font-medium text-[var(--kb-accent-text)] truncate">
-            · {PERSONA_OPTIONS.find((p) => p.id === persona)?.label}
-          </span>
+          <h2 className="text-[13px] sm:text-sm font-semibold text-[var(--kb-text)] whitespace-nowrap">Чат ШІ</h2>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={onStartNewChat}
+            onClick={() => {
+              setShowSessions(false);
+              setOnlyPinned(false);
+              onStartNewChat();
+            }}
             aria-label="Новий чат"
-            title="Створити новий чат (старий переноситься в закладки)"
-            className="px-2 py-1 text-xs font-semibold bg-[var(--kb-accent)] text-[var(--kb-on-accent)] hover:bg-[var(--kb-accent-hover)] rounded-lg flex items-center gap-1 cursor-pointer min-h-[30px]"
+            title="Створити новий чат (поточний зберігається в сесіях)"
+            className="px-2 py-1 text-[11px] font-semibold bg-[var(--kb-accent)] text-[var(--kb-on-accent)] hover:bg-[var(--kb-accent-hover)] rounded-lg flex items-center gap-1 cursor-pointer min-h-[28px] whitespace-nowrap"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5 shrink-0" />
             <span>Новий чат</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="chat-sessions-btn"
+            onClick={() => setShowSessions((v) => !v)}
+            aria-label="Попередні сесії чату"
+            aria-expanded={showSessions}
+            title="Попередні сесії спілкування з ШІ"
+            className={`px-2 py-1 text-[11px] font-medium border rounded-lg flex items-center gap-1 cursor-pointer min-h-[28px] whitespace-nowrap transition-colors ${
+              showSessions
+                ? 'bg-[var(--kb-accent-soft)] border-[var(--kb-accent-border)] text-[var(--kb-accent-text)]'
+                : 'bg-[var(--kb-elevated)] border-[var(--kb-border)] text-[var(--kb-text-body)] hover:opacity-90'
+            }`}
+          >
+            <History className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden min-[420px]:inline">Сесії</span>
+            {chatSessions.length > 0 && (
+              <span className="px-1 py-0.2 rounded bg-[var(--kb-bg)]/80 text-[10px] font-mono leading-tight">
+                {chatSessions.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -325,7 +481,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             onClick={() => setShowControls((v) => !v)}
             aria-label="Параметри ШІ"
             title="Налаштування ШІ"
-            className={`p-1.5 text-xs font-medium border rounded-lg flex items-center justify-center cursor-pointer min-h-[30px] min-w-[30px] transition-colors ${
+            className={`w-7 h-7 text-xs font-medium border rounded-lg flex items-center justify-center cursor-pointer transition-colors ${
               showControls
                 ? 'bg-[var(--kb-accent-soft)] border-[var(--kb-accent-border)] text-[var(--kb-accent-text)]'
                 : 'bg-[var(--kb-elevated)] border-[var(--kb-border)] text-[var(--kb-text-body)] hover:opacity-90'
@@ -339,7 +495,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             onClick={onOpenAudit}
             aria-label="Аудит безпеки"
             title="Аудит безпеки"
-            className="p-1.5 text-xs font-medium text-[var(--kb-text-body)] bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] rounded-lg flex items-center justify-center cursor-pointer min-h-[30px] min-w-[30px]"
+            className="w-7 h-7 text-xs font-medium text-[var(--kb-text-body)] bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] rounded-lg flex items-center justify-center cursor-pointer"
           >
             <ShieldAlert className="w-3.5 h-3.5 text-[var(--kb-warning)]" />
           </button>
@@ -350,7 +506,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             disabled={exporting}
             aria-label="Експортувати діалог"
             title="Експорт (.md)"
-            className="p-1.5 text-xs font-medium text-[var(--kb-text-body)] bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] rounded-lg flex items-center justify-center cursor-pointer min-h-[30px] min-w-[30px]"
+            className="w-7 h-7 text-xs font-medium text-[var(--kb-text-body)] bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] rounded-lg flex items-center justify-center cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
           </button>
@@ -359,18 +515,132 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             type="button"
             onClick={() => setOnlyPinned((v) => !v)}
             aria-pressed={onlyPinned}
+            aria-label="Закладки"
             title="Закладки"
-            className={`px-2 py-1 text-[11px] font-medium rounded-md border flex items-center gap-1 cursor-pointer transition-colors ${
+            className={`h-7 px-1.5 text-[11px] font-medium rounded-lg border flex items-center gap-0.5 cursor-pointer transition-colors ${
               onlyPinned
                 ? 'bg-[var(--kb-accent-soft)] border-[var(--kb-accent-border)] text-[var(--kb-accent-text)]'
                 : 'bg-[var(--kb-elevated)] border-[var(--kb-border)] text-[var(--kb-text-muted)] hover:text-[var(--kb-text)]'
             }`}
           >
-            <Bookmark className="w-3 h-3" />
-            <span>{pinnedCount > 0 ? pinnedCount : ''}</span>
+            <Bookmark className="w-3 h-3 shrink-0" />
+            {pinnedCount > 0 && <span>{pinnedCount}</span>}
           </button>
         </div>
       </div>
+
+      {/* Collapsible Previous Chat Sessions Drawer */}
+      {showSessions && (
+        <div
+          data-testid="chat-sessions-panel"
+          className="border-b border-[var(--kb-border)] bg-[var(--kb-bg)]/95 flex flex-col max-h-72 animate-in slide-in-from-top-1 duration-150"
+        >
+          <div className="px-3 py-2 border-b border-[var(--kb-border-subtle)] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--kb-text)]">
+              <History className="w-3.5 h-3.5 text-[var(--kb-accent-text)] shrink-0" />
+              <span>Попередні сесії ({chatSessions.length})</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSessions(false)}
+              aria-label="Закрити список сесій"
+              className="p-1 rounded text-[var(--kb-text-muted)] hover:text-[var(--kb-text)] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {chatSessions.length > 3 && (
+            <div className="px-3 py-1.5 border-b border-[var(--kb-border-subtle)]">
+              <input
+                type="text"
+                value={sessionSearch}
+                onChange={(e) => setSessionSearch(e.target.value)}
+                placeholder="Пошук сесій..."
+                aria-label="Пошук сесій чату"
+                className="w-full px-2.5 py-1 text-xs bg-[var(--kb-surface)] border border-[var(--kb-border)] focus:border-[var(--kb-accent)] rounded-md text-[var(--kb-text)] placeholder:text-[var(--kb-text-muted)] outline-none"
+              />
+            </div>
+          )}
+
+          <div className="overflow-y-auto divide-y divide-[var(--kb-border-subtle)]">
+            {filteredSessions.length === 0 ? (
+              <div className="px-3 py-4 text-center text-xs text-[var(--kb-text-muted)]">
+                Збережених сесій не знайдено.
+              </div>
+            ) : (
+              filteredSessions.map((session) => {
+                const isActive =
+                  session.isActive || (Boolean(activeChatSessionId) && session.id === activeChatSessionId);
+                return (
+                  <div
+                    key={session.id}
+                    className={`flex items-center gap-1.5 px-3 py-2 transition-colors ${
+                      isActive ? 'bg-[var(--kb-accent-soft)]/50' : 'hover:bg-[var(--kb-elevated)]/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      data-testid={`chat-session-${session.id}`}
+                      onClick={() => {
+                        setShowSessions(false);
+                        setOnlyPinned(false);
+                        if (!isActive) {
+                          onSelectChatSession?.(session.id);
+                        }
+                      }}
+                      className="flex-1 min-w-0 text-left space-y-0.5 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <MessageSquare
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isActive ? 'text-[var(--kb-accent-text)]' : 'text-[var(--kb-text-muted)]'
+                          }`}
+                        />
+                        <span className="text-xs font-semibold text-[var(--kb-text)] truncate">
+                          {session.title}
+                        </span>
+                        {isActive && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--kb-accent)] text-[var(--kb-on-accent)] text-[10px] font-semibold shrink-0">
+                            Активна
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[var(--kb-text-muted)] truncate pl-5">
+                        {session.preview}
+                      </p>
+                      <div className="flex items-center gap-2 text-[10px] text-[var(--kb-text-muted)] pl-5">
+                        <span>{formatSessionTime(session.updatedAt)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{session.messagesCount} повід.</span>
+                        {session.projectName && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono truncate">{session.projectName}</span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+
+                    {!isActive && chatSessions.length > 1 && onDeleteChatSession && (
+                      <button
+                        type="button"
+                        data-testid={`delete-chat-session-${session.id}`}
+                        onClick={() => onDeleteChatSession(session.id)}
+                        aria-label={`Видалити сесію ${session.title}`}
+                        title="Видалити сесію"
+                        className="p-1.5 rounded-md text-[var(--kb-text-muted)] hover:text-[var(--kb-danger)] hover:bg-[var(--kb-danger-soft)] shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Optional Collapsible Controls Bar */}
       {showControls && (
@@ -568,6 +838,13 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                     : 'w-full bg-[var(--kb-bg)] border border-[var(--kb-border)] text-[var(--kb-text-body)]'
                 }`}
               >
+                {msg.attachments && msg.attachments.length > 0 && (
+                  <ChatAttachmentList
+                    attachments={msg.attachments}
+                    isUserMessage={msg.role === 'user'}
+                    onImportArchiveProject={onImportArchiveProject}
+                  />
+                )}
                 <ChatMarkdown
                   text={msg.text}
                   isUser={msg.role === 'user'}
@@ -604,15 +881,27 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                         )}
                         <span className="text-[var(--kb-text-body)] truncate">{step.summary}</span>
                       </div>
-                      {step.path && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenFile(step.path!)}
-                          className="text-[var(--kb-accent-text)] hover:underline font-mono shrink-0 cursor-pointer"
-                        >
-                          Відкрити
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        {step.url && (
+                          <a
+                            href={step.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[var(--kb-accent-text)] hover:underline font-mono shrink-0"
+                          >
+                            URL
+                          </a>
+                        )}
+                        {step.path && !step.path.includes(':') && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenFile(step.path!)}
+                            className="text-[var(--kb-accent-text)] hover:underline font-mono shrink-0 cursor-pointer"
+                          >
+                            Відкрити
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -691,7 +980,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
         )}
 
         {/* Starter Suggestion Grid */}
-        {!onlyPinned && messages.length <= 1 && !aiBusy && (
+        {!onlyPinned && activeMessagesCount <= 1 && !aiBusy && (
           <div className="grid grid-cols-2 gap-2 pt-1" data-testid="starter-cards">
             {starterCards.map((card) => (
               <button
@@ -829,8 +1118,94 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="p-3 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            data-testid="chat-file-input"
+            aria-label="Завантажити фото, відео, файли або архіви"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void handleFilesAdded(e.target.files);
+              }
+            }}
+          />
+
+          {(pendingAttachments.length > 0 || uploadingAttachments) && (
+            <div
+              data-testid="pending-attachments-bar"
+              className="flex items-center gap-1.5 flex-wrap pb-1"
+            >
+              {pendingAttachments.map((att) => {
+                const Icon =
+                  att.kind === 'image'
+                    ? ImageIcon
+                    : att.kind === 'video'
+                    ? Video
+                    : att.kind === 'audio'
+                    ? Music
+                    : att.kind === 'archive'
+                    ? FileArchive
+                    : att.kind === 'code'
+                    ? FileCode2
+                    : FileText;
+                return (
+                  <div
+                    key={att.id}
+                    data-testid={`pending-attachment-${att.id}`}
+                    className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--kb-surface)] border border-[var(--kb-border)] text-xs max-w-[230px]"
+                  >
+                    {att.kind === 'image' && att.mimeType !== 'image/svg+xml' && att.previewUrl ? (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="w-5 h-5 rounded object-cover shrink-0"
+                      />
+                    ) : (
+                      <Icon className="w-3.5 h-3.5 text-[var(--kb-accent-text)] shrink-0" />
+                    )}
+                    <span className="truncate font-medium text-[var(--kb-text)]">{att.name}</span>
+                    <span className="text-[10px] text-[var(--kb-text-muted)] shrink-0">
+                      {att.kind === 'archive' && att.archiveFileCount !== undefined
+                        ? `${att.archiveFileCount} ф.`
+                        : formatAttachmentSize(att.size)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemovePendingAttachment(att.id)}
+                      aria-label={`Видалити вкладення ${att.name}`}
+                      className="p-0.5 rounded text-[var(--kb-text-muted)] hover:text-[var(--kb-danger)] cursor-pointer shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              })}
+
+              {uploadingAttachments && (
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--kb-surface)] border border-[var(--kb-accent-border)] text-xs text-[var(--kb-accent-text)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Завантаження...</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-1.5 min-w-0">
+            <div className="flex items-center gap-1 flex-wrap">
+              <button
+                type="button"
+                data-testid="attach-files-btn"
+                disabled={uploadingAttachments}
+                onClick={() => fileInputRef.current?.click()}
+                title="Додати фото, відео, аудіо, документи, код або архіви (.zip/.tar.gz)"
+                aria-label="Прикріпити фото, відео, файл або архів"
+                className="px-2 py-1 text-xs font-medium text-[var(--kb-accent-text)] bg-[var(--kb-accent-soft)] hover:opacity-90 border border-[var(--kb-accent-border)] rounded-md flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <Paperclip className="w-3 h-3" />
+                <span>Додати</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -870,7 +1245,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
               </button>
             </div>
             {activeFilePath && (
-              <span className="text-[11px] font-mono text-[var(--kb-text-muted)] truncate max-w-[140px]">
+              <span className="hidden sm:inline text-[11px] font-mono text-[var(--kb-text-muted)] truncate max-w-[100px]">
                 {activeFilePath}
               </span>
             )}
@@ -890,13 +1265,19 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                 setForceSlashMenu(false);
                 setForceMentionMenu(false);
               }}
+              onPaste={(e) => {
+                if (e.clipboardData?.files?.length) {
+                  e.preventDefault();
+                  void handleFilesAdded(e.clipboardData.files);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   handleSubmit(e);
                 }
               }}
-              placeholder="Напишіть команду, /review або @файл..."
+              placeholder="Напишіть команду, перетягніть фото/відео/архів, або /review..."
               className="flex-1 px-3 py-2 text-sm bg-[var(--kb-surface)] border border-[var(--kb-border)] focus:border-[var(--kb-accent)] rounded-lg text-[var(--kb-text)] placeholder:text-[var(--kb-text-muted)] outline-none resize-none"
             />
 
@@ -918,7 +1299,11 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
 
               <button
                 type="submit"
-                disabled={aiBusy || !input.trim()}
+                disabled={
+                  aiBusy ||
+                  uploadingAttachments ||
+                  (!input.trim() && pendingAttachments.length === 0)
+                }
                 aria-label="Надіслати команду ШІ"
                 className="p-2 bg-[var(--kb-accent)] hover:bg-[var(--kb-accent-hover)] disabled:opacity-40 text-[var(--kb-on-accent)] rounded-lg transition-colors cursor-pointer min-h-[40px] min-w-[40px] flex items-center justify-center"
               >

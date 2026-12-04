@@ -190,10 +190,13 @@ export function detectLanguage(filePath: string): string {
   switch (ext) {
     case 'ts':
     case 'tsx':
+    case 'mts':
+    case 'cts':
       return 'TypeScript';
     case 'js':
     case 'jsx':
     case 'mjs':
+    case 'cjs':
       return 'JavaScript';
     case 'json':
       return 'JSON';
@@ -201,8 +204,12 @@ export function detectLanguage(filePath: string): string {
     case 'scss':
       return 'CSS';
     case 'html':
+    case 'htm':
+    case 'svg':
+    case 'xml':
       return 'HTML';
     case 'md':
+    case 'mdx':
       return 'Markdown';
     case 'py':
       return 'Python';
@@ -215,6 +222,12 @@ export function detectLanguage(filePath: string): string {
     case 'yml':
     case 'yaml':
       return 'YAML';
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+      return 'Bash';
+    case 'toml':
+      return 'TOML';
     default:
       return 'Text';
   }
@@ -249,7 +262,18 @@ export function searchWorkspaceFiles(
 
 export interface ParsedAiAction {
   type: 'tool' | 'final';
-  toolName?: 'list_files' | 'read_file' | 'edit_file' | 'create_file' | 'delete_file' | 'search_in_files';
+  toolName?:
+    | 'list_files'
+    | 'read_file'
+    | 'edit_file'
+    | 'create_file'
+    | 'delete_file'
+    | 'search_in_files'
+    | 'web_search'
+    | 'browse_url'
+    | 'github_search'
+    | 'github_read'
+    | 'github_write';
   args?: Record<string, unknown>;
   text?: string;
 }
@@ -261,6 +285,11 @@ const ALLOWED_AI_TOOLS = new Set([
   'create_file',
   'delete_file',
   'search_in_files',
+  'web_search',
+  'browse_url',
+  'github_search',
+  'github_read',
+  'github_write',
 ]);
 
 export function parseAiActionFromText(raw: string): ParsedAiAction {
@@ -405,6 +434,23 @@ export function expandSlashCommand(
   return { command: null, text: trimmed };
 }
 
+export function isValidGithubRepoSlug(raw: string): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return /^[a-zA-Z0-9_.-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(trimmed);
+}
+
+export function sanitizeGithubBranch(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 100) return 'main';
+  return /^[a-zA-Z0-9_./-]+$/.test(trimmed) && !trimmed.includes('..') ? trimmed : 'main';
+}
+
+export function sanitizeProjectName(raw: string): string {
+  const cleaned = raw.replace(/[\r\n\t\0<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.slice(0, 48);
+}
+
 export function buildJsonToolSystemPrompt(
   memoryBlock?: string,
   knowledgeBlock?: string
@@ -420,6 +466,11 @@ export function buildJsonToolSystemPrompt(
 {"tool":"create_file","args":{"path":"src/new.ts","content":"...вміст...","summary":"Створено файл"}}
 {"tool":"delete_file","args":{"path":"src/old.ts","summary":"Видалено файл"}}
 {"tool":"search_in_files","args":{"query":"текст пошуку"}}
+{"tool":"web_search","args":{"query":"пошуковий запит в інтернеті"}}
+{"tool":"browse_url","args":{"url":"https://example.com/docs"}}
+{"tool":"github_search","args":{"query":"react router typescript"}}
+{"tool":"github_read","args":{"repo":"owner/repo","path":"README.md","branch":"main"}}
+{"tool":"github_write","args":{"repo":"owner/repo","path":"src/index.ts","content":"...вміст...","message":"Оновлено файл через KodaBridge","branch":"main"}}
 
 Правила інженерної якості:
 1. Перед редагуванням файлу спершу виклич read_file щоб знати точний поточний вміст.

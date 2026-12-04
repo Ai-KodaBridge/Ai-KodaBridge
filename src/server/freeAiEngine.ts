@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
-import type { SearchMatch, SecurityFinding, ToolStepLog } from '../shared/types.ts';
+import type {
+  GithubRepoSummary,
+  SearchMatch,
+  SecurityFinding,
+  ToolStepLog,
+  WebBrowseResult,
+  WebSearchResult,
+} from '../shared/types.ts';
 import {
   buildJsonToolSystemPrompt,
   detectLanguage,
@@ -16,6 +23,21 @@ export interface WorkspaceToolCallbacks {
   createFile: (path: string, content: string, summary: string) => Promise<{ path: string }>;
   deleteFile: (path: string, summary: string) => Promise<{ path: string }>;
   searchFiles: (query: string) => Promise<SearchMatch[]>;
+  webSearch?: (query: string) => Promise<{ answer: string; sources: WebSearchResult[] }>;
+  browseUrl?: (url: string) => Promise<WebBrowseResult>;
+  githubSearch?: (query: string) => Promise<GithubRepoSummary[]>;
+  githubRead?: (
+    repo: string,
+    path: string,
+    branch?: string
+  ) => Promise<{ path: string; branch: string; content: string; htmlUrl?: string }>;
+  githubWrite?: (
+    repo: string,
+    path: string,
+    content: string,
+    message: string,
+    branch?: string
+  ) => Promise<{ path: string; branch: string; commitSha: string; htmlUrl?: string }>;
   activeFilePath: string | null;
   filePaths: string[];
   onToolStep?: (steps: ToolStepLog[]) => void;
@@ -236,6 +258,7 @@ export async function runJsonToolLoop(
       name: action.toolName,
       path: typeof args.path === 'string' ? args.path : undefined,
       query: typeof args.query === 'string' ? args.query : undefined,
+      url: typeof args.url === 'string' ? args.url : undefined,
       status: 'running',
       summary: `Виконую ${action.toolName}...`,
     };
@@ -289,6 +312,60 @@ export async function runJsonToolLoop(
         toolStep.status = 'done';
         toolStep.summary = `Пошук "${String(args.query ?? '')}": ${matches.length} збігів`;
         toolResult = { matches };
+      } else if (action.toolName === 'web_search') {
+        if (!io.webSearch) throw new Error('Веб-пошук недоступний');
+        const q = String(args.query ?? '');
+        const res = await io.webSearch(q);
+        toolStep.status = 'done';
+        toolStep.summary = `Пошук в інтернеті "${q}": ${res.sources.length} джерел`;
+        toolResult = {
+          answer: res.answer.slice(0, 3500),
+          sources: res.sources.slice(0, 6),
+        };
+      } else if (action.toolName === 'browse_url') {
+        if (!io.browseUrl) throw new Error('Перегляд веб-сторінок недоступний');
+        const targetUrl = String(args.url ?? '');
+        const page = await io.browseUrl(targetUrl);
+        toolStep.status = 'done';
+        toolStep.url = page.url;
+        toolStep.summary = `Відкрито ${page.title.slice(0, 60)}`;
+        toolResult = {
+          url: page.url,
+          title: page.title,
+          textContent: page.textContent.slice(0, 5000),
+          links: page.links.slice(0, 12),
+        };
+      } else if (action.toolName === 'github_search') {
+        if (!io.githubSearch) throw new Error('Пошук GitHub недоступний');
+        const q = String(args.query ?? '');
+        const repos = await io.githubSearch(q);
+        toolStep.status = 'done';
+        toolStep.summary = `GitHub пошук "${q}": ${repos.length} репозиторіїв`;
+        toolResult = { repos };
+      } else if (action.toolName === 'github_read') {
+        if (!io.githubRead) throw new Error('Читання GitHub недоступне');
+        const repo = String(args.repo ?? '');
+        const filePath = String(args.path ?? '');
+        const branch = typeof args.branch === 'string' ? args.branch : undefined;
+        const file = await io.githubRead(repo, filePath, branch);
+        toolStep.status = 'done';
+        toolStep.path = `${repo}:${file.path}`;
+        toolStep.url = file.htmlUrl;
+        toolStep.summary = `Прочитано з GitHub ${repo}/${file.path}`;
+        toolResult = { ...file, content: file.content.slice(0, 6000) };
+      } else if (action.toolName === 'github_write') {
+        if (!io.githubWrite) throw new Error('Запис у GitHub недоступний');
+        const repo = String(args.repo ?? '');
+        const filePath = String(args.path ?? '');
+        const content = String(args.content ?? '');
+        const message = String(args.message ?? `Оновлено ${filePath} через KodaBridge`);
+        const branch = typeof args.branch === 'string' ? args.branch : undefined;
+        const res = await io.githubWrite(repo, filePath, content, message, branch);
+        toolStep.status = 'done';
+        toolStep.path = `${repo}:${res.path}`;
+        toolStep.url = res.htmlUrl;
+        toolStep.summary = `Закомічено в GitHub ${repo}/${res.path}`;
+        toolResult = { ok: true, ...res };
       }
     } catch (err) {
       toolStep.status = 'error';
@@ -378,13 +455,15 @@ export async function runLocalCodeEngine(
     name: ToolStepLog['name'],
     summary: string,
     path?: string,
-    query?: string
+    query?: string,
+    url?: string
   ) => {
     const step: ToolStepLog = {
       id: crypto.randomUUID(),
       name,
       path,
       query,
+      url,
       status: 'done',
       summary,
     };
@@ -399,10 +478,93 @@ export async function runLocalCodeEngine(
     ) && !findMentionedFile(userText, io.filePaths);
   if (isGreetingOrIdentity) {
     return {
-      text: `Привіт! Я KodaBridge — ваш ШІ-асистент рівня Senior Engineer для роботи з кодом на ПК і смартфоні.\n\nКоманди та можливості:\n- \`@файл\` — швидке прикріплення файлу в контекст\n- \`/review\` — аудит коду й безпеки (OWASP Top 10)\n- \`/test\` — генерація модульних тестів (\`node:test\`)\n- \`/refactor\` — чиста архітектура і типізація\n- «Додай функцію multiply у src/utils/math.ts» — пропозиція змін у режимі порівняння (Diff) перед застосуванням.`,
+      text: `Привіт! Я KodaBridge — ваш ШІ-асистент рівня Senior Engineer для роботи з кодом на ПК і смартфоні.\n\nКоманди та можливості:\n- \`@файл\` — швидке прикріплення файлу в контекст\n- \`/review\` — аудит коду й безпеки (OWASP Top 10)\n- \`/test\` — генерація модульних тестів (\`node:test\`)\n- Пошук в інтернеті та перегляд URL (\`https://...\`)\n- Читання і запис у GitHub репозиторії.`,
       toolSteps,
       editedPaths,
     };
+  }
+
+  // 0.2 Direct URL browsing ("переглянь https://..." or "відкрий сайт https://...")
+  const urlMatch = userText.match(/https?:\/\/[^\s)>\]"']+/i);
+  if (urlMatch && io.browseUrl) {
+    try {
+      const page = await io.browseUrl(urlMatch[0]);
+      recordStep('browse_url', `Відкрито ${page.title.slice(0, 60)}`, undefined, undefined, page.url);
+      const linksList = page.links
+        .slice(0, 6)
+        .map((l) => `- [${l.text}](${l.url})`)
+        .join('\n');
+      return {
+        text: `### ${page.title}\nURL: ${page.url}\n\n${page.textContent.slice(0, 1800)}${
+          linksList ? `\n\n**Посилання на сторінці:**\n${linksList}` : ''
+        }`,
+        toolSteps,
+        editedPaths,
+      };
+    } catch (err) {
+      return {
+        text: `Не вдалося відкрити URL (${err instanceof Error ? err.message : 'помилка завантаження'}).`,
+        toolSteps,
+        editedPaths,
+      };
+    }
+  }
+
+  // 0.3 GitHub search ("знайди на github ...")
+  if (/(?:github|гітхаб|гіт хаб)/i.test(lower) && /(?:знайди|пошук|репозиторі|search)/i.test(lower) && io.githubSearch) {
+    const query = userText
+      .replace(/(?:знайди|пошук|репозиторій|репозиторії|на|в|github|гітхаб|гіт хаб|search)/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'typescript';
+    try {
+      const repos = await io.githubSearch(query);
+      recordStep('github_search', `GitHub пошук "${query}": ${repos.length} репозиторіїв`, undefined, query);
+      if (repos.length === 0) {
+        return { text: `На GitHub за запитом «${query}» репозиторіїв не знайдено.`, toolSteps, editedPaths };
+      }
+      const list = repos
+        .slice(0, 6)
+        .map((r) => `- **${r.fullName}** (★ ${r.stars}, ${r.language || 'code'}) — ${r.description || 'без опису'}\n  ${r.url}`)
+        .join('\n');
+      return {
+        text: `### Знайдені репозиторії на GitHub («${query}»)\n${list}\n\nВи можете імпортувати будь-який із них як окремий проєкт через кнопку **GitHub** у верхній панелі.`,
+        toolSteps,
+        editedPaths,
+      };
+    } catch (err) {
+      return {
+        text: `Помилка пошуку на GitHub: ${err instanceof Error ? err.message : 'невідома помилка'}`,
+        toolSteps,
+        editedPaths,
+      };
+    }
+  }
+
+  // 0.4 Live Web Search ("пошукай в інтернеті ...", "знайди в мережі ...", "загугли ...")
+  if (/(?:пошукай|знайди|загугли|подивись).*(?:інтернет|мереж|веб|гугл|google|web)/i.test(lower) && io.webSearch) {
+    const cleanQ = userText
+      .replace(/(?:пошукай|знайди|загугли|подивись|будь ласка|в інтернеті|в мережі|в вебі|у гуглі|в google|web)/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || userText;
+    try {
+      const webRes = await io.webSearch(cleanQ);
+      recordStep('web_search', `Пошук в інтернеті "${cleanQ}": ${webRes.sources.length} джерел`, undefined, cleanQ);
+      const sourcesMd = webRes.sources
+        .slice(0, 6)
+        .map((s) => `- [${s.title}](${s.url || '#'})`)
+        .join('\n');
+      return {
+        text: `${webRes.answer}${sourcesMd ? `\n\n**Джерела:**\n${sourcesMd}` : ''}`,
+        toolSteps,
+        editedPaths,
+      };
+    } catch (err) {
+      return {
+        text: `Помилка веб-пошуку: ${err instanceof Error ? err.message : 'невідома помилка'}`,
+        toolSteps,
+        editedPaths,
+      };
+    }
   }
 
   // 0.5 Security & Quality Audit across workspace

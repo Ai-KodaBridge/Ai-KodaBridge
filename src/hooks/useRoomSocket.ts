@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AiEngineMode,
   AiPersona,
+  ChatAttachmentSummary,
   DeviceRole,
+  KanbanTaskPriority,
+  KanbanTaskStatus,
   RoomSnapshot,
   SearchMatch,
   SecurityFinding,
@@ -285,8 +288,8 @@ export function useRoomSocket() {
   }, [sendWs]);
 
   const openFile = useCallback(
-    (path: string) => {
-      sendWs({ type: 'file:open', path });
+    (path: string, projectId?: string) => {
+      sendWs({ type: 'file:open', path, ...(projectId ? { projectId } : {}) });
     },
     [sendWs]
   );
@@ -353,15 +356,15 @@ export function useRoomSocket() {
   }, [sendWs]);
 
   const createFile = useCallback(
-    (path: string, content = '') => {
-      sendWs({ type: 'file:create', path, content });
+    (path: string, content = '', projectId?: string) => {
+      sendWs({ type: 'file:create', path, content, ...(projectId ? { projectId } : {}) });
     },
     [sendWs]
   );
 
   const deleteFile = useCallback(
-    (path: string) => {
-      sendWs({ type: 'file:delete', path });
+    (path: string, projectId?: string) => {
+      sendWs({ type: 'file:delete', path, ...(projectId ? { projectId } : {}) });
     },
     [sendWs]
   );
@@ -378,10 +381,11 @@ export function useRoomSocket() {
       message: string,
       thinkingMode: 'fast' | 'deep',
       engineMode: AiEngineMode = 'auto',
-      persona: AiPersona = 'genius'
+      persona: AiPersona = 'genius',
+      attachmentIds: string[] = []
     ) => {
       const trimmed = message.trim();
-      if (!roomId || !trimmed) return;
+      if (!roomId || (!trimmed && attachmentIds.length === 0)) return;
 
       const sourceDevice = role === 'phone' ? 'phone' : 'pc';
 
@@ -392,6 +396,7 @@ export function useRoomSocket() {
           body: JSON.stringify({
             roomId,
             message: trimmed,
+            attachmentIds,
             sourceDevice,
             thinkingMode,
             engineMode,
@@ -407,6 +412,66 @@ export function useRoomSocket() {
       }
     },
     [roomId, role]
+  );
+
+  const uploadChatAttachments = useCallback(
+    async (files: File[]): Promise<ChatAttachmentSummary[]> => {
+      if (!roomId || files.length === 0) return [];
+      const formData = new FormData();
+      for (const file of files.slice(0, 8)) {
+        formData.append('files', file);
+      }
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/attachments`, {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося завантажити файли');
+          return [];
+        }
+        return Array.isArray(data.attachments) ? (data.attachments as ChatAttachmentSummary[]) : [];
+      } catch {
+        setErrorToast('Помилка мережі при завантаженні файлів');
+        return [];
+      }
+    },
+    [roomId]
+  );
+
+  const deleteChatAttachment = useCallback(
+    async (attachmentId: string) => {
+      if (!roomId) return;
+      await fetch(
+        `/api/rooms/${encodeURIComponent(roomId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { method: 'DELETE' }
+      ).catch(() => undefined);
+    },
+    [roomId]
+  );
+
+  const importArchiveAsProject = useCallback(
+    async (attachmentId: string) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/attachments/${encodeURIComponent(attachmentId)}/import-project`,
+          { method: 'POST' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося імпортувати архів як проєкт');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка імпорту архіву в проєкт');
+        return false;
+      }
+    },
+    [roomId]
   );
 
   const exportSessionMarkdown = useCallback(async (): Promise<{
@@ -539,14 +604,379 @@ export function useRoomSocket() {
   const startNewChat = useCallback(async () => {
     if (!roomId) return;
     try {
-      await fetch(`/api/rooms/${encodeURIComponent(roomId)}/new-chat`, {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/new-chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.snapshot) setSnapshot(data.snapshot);
     } catch {
       setErrorToast('Не вдалося створити новий чат');
     }
   }, [roomId]);
+
+  const selectChatSession = useCallback(
+    async (sessionId: string) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/chats/${encodeURIComponent(sessionId)}/select`,
+          { method: 'POST' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося відкрити сесію чату');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Не вдалося перемкнути сесію чату');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const deleteChatSession = useCallback(
+    async (sessionId: string) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/chats/${encodeURIComponent(sessionId)}`,
+          { method: 'DELETE' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося видалити сесію чату');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Не вдалося видалити сесію чату');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const createProject = useCallback(
+    async (name: string, template: 'empty' | 'ts-app' | 'api' = 'ts-app') => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/projects`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, template }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося створити проєкт');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка мережі при створенні проєкту');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const selectProject = useCallback(
+    async (projectId: string) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/projects/${encodeURIComponent(projectId)}/select`,
+          { method: 'POST' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося переключити проєкт');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка переключення проєкту');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const deleteProject = useCallback(
+    async (projectId: string) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/projects/${encodeURIComponent(projectId)}`,
+          { method: 'DELETE' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося видалити проєкт');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка видалення проєкту');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const searchGithubRepos = useCallback(
+    async (query: string) => {
+      if (!query.trim()) return { ok: true, repos: [] };
+      try {
+        const res = await fetch(
+          `/api/github/search?q=${encodeURIComponent(query.trim())}&roomId=${encodeURIComponent(roomId || '')}`
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, repos: [], error: data.error || 'Помилка пошуку GitHub' };
+        }
+        return { ok: true, repos: data.repos ?? [] };
+      } catch {
+        return { ok: false, repos: [], error: 'Помилка мережі при пошуку на GitHub' };
+      }
+    },
+    [roomId]
+  );
+
+  const connectGithub = useCallback(
+    async (params: { repo: string; branch?: string; token?: string; clearToken?: boolean }) => {
+      if (!roomId) return { ok: false, error: 'Немає активної кімнати' };
+      try {
+        const res = await fetch('/api/github/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, ...params }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Помилка налаштування GitHub' };
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Помилка мережі GitHub' };
+      }
+    },
+    [roomId]
+  );
+
+  const importGithubRepo = useCallback(
+    async (params: { repo: string; branch?: string; token?: string }) => {
+      if (!roomId) return { ok: false, error: 'Немає активної кімнати' };
+      try {
+        const res = await fetch('/api/github/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, ...params }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Не вдалося імпортувати репозиторій' };
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return { ok: true, importedCount: data.importedCount ?? 0 };
+      } catch {
+        return { ok: false, error: 'Помилка мережі при імпорті з GitHub' };
+      }
+    },
+    [roomId]
+  );
+
+  const commitFileToGithub = useCallback(
+    async (params: {
+      repo?: string;
+      branch?: string;
+      path: string;
+      content?: string;
+      message: string;
+      token?: string;
+    }) => {
+      if (!roomId) return { ok: false, error: 'Немає активної кімнати' };
+      try {
+        const res = await fetch('/api/github/commit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, ...params }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Не вдалося закомітити файл у GitHub' };
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return { ok: true, result: data.result };
+      } catch {
+        return { ok: false, error: 'Помилка мережі при записі у GitHub' };
+      }
+    },
+    [roomId]
+  );
+
+  const createTask = useCallback(
+    async (input: {
+      title: string;
+      description?: string;
+      priority?: KanbanTaskPriority;
+      targetFiles?: string[];
+      persona?: AiPersona;
+    }) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/tasks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...input,
+            createdBy: role === 'phone' ? 'phone' : 'pc',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося додати задачу');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка мережі при створенні задачі');
+        return false;
+      }
+    },
+    [roomId, role]
+  );
+
+  const updateTask = useCallback(
+    async (
+      taskId: string,
+      patch: {
+        title?: string;
+        description?: string;
+        status?: KanbanTaskStatus;
+        priority?: KanbanTaskPriority;
+        targetFiles?: string[];
+        persona?: AiPersona;
+      }
+    ) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskId)}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося оновити задачу');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка мережі при оновленні задачі');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const deleteTask = useCallback(
+    async (taskId: string) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskId)}`,
+          { method: 'DELETE' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося видалити задачу');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка мережі при видаленні задачі');
+        return false;
+      }
+    },
+    [roomId]
+  );
+
+  const runTaskWithAi = useCallback(
+    async (
+      taskId: string,
+      opts?: { thinkingMode?: 'fast' | 'deep'; engineMode?: AiEngineMode }
+    ) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskId)}/run`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourceDevice: role === 'phone' ? 'phone' : 'pc',
+              thinkingMode: opts?.thinkingMode ?? 'fast',
+              engineMode: opts?.engineMode ?? 'auto',
+            }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося виконати задачу з ШІ');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка мережі при запуску задачі');
+        return false;
+      }
+    },
+    [roomId, role]
+  );
+
+  const runNextQueuedTask = useCallback(
+    async (opts?: { thinkingMode?: 'fast' | 'deep'; engineMode?: AiEngineMode }) => {
+      if (!roomId) return false;
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/tasks/run-next`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sourceDevice: role === 'phone' ? 'phone' : 'pc',
+            thinkingMode: opts?.thinkingMode ?? 'fast',
+            engineMode: opts?.engineMode ?? 'auto',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setErrorToast(data.error || 'Не вдалося запустити задачу з черги');
+          return false;
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        return true;
+      } catch {
+        setErrorToast('Помилка мережі при запуску черги');
+        return false;
+      }
+    },
+    [roomId, role]
+  );
 
   return {
     role,
@@ -572,6 +1002,9 @@ export function useRoomSocket() {
     deleteFile,
     revertChange,
     sendAiMessage,
+    uploadChatAttachments,
+    deleteChatAttachment,
+    importArchiveAsProject,
     exportSessionMarkdown,
     addMemory,
     deleteMemory,
@@ -581,5 +1014,20 @@ export function useRoomSocket() {
     togglePinMessage,
     runProjectAudit,
     startNewChat,
+    selectChatSession,
+    deleteChatSession,
+    createProject,
+    selectProject,
+    deleteProject,
+    searchGithubRepos,
+    connectGithub,
+    importGithubRepo,
+    commitFileToGithub,
+    createTask,
+    updateTask,
+    deleteTask,
+    runTaskWithAi,
+    runNextQueuedTask,
   };
 }
+

@@ -74,8 +74,8 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
   const metrics = useMemo(() => calculateCodeMetrics(content), [content]);
 
   const highlightedTokens = useMemo(
-    () => tokenizeCode(content, language),
-    [content, language]
+    () => tokenizeCode(content, language, activeFilePath),
+    [content, language, activeFilePath]
   );
 
   const diffTarget = useMemo(
@@ -126,9 +126,9 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
 
   const renderHighlightedLine = (text: string) => {
     if (!text) return ' ';
-    const tokens = tokenizeCode(text, language);
+    const tokens = tokenizeCode(text, language, activeFilePath);
     return tokens.map((tok, idx) => (
-      <span key={idx} className={TOKEN_COLOR_CLASSES[tok.type]}>
+      <span key={idx} data-token-type={tok.type} className={TOKEN_COLOR_CLASSES[tok.type]}>
         {tok.value}
       </span>
     ));
@@ -624,10 +624,12 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
             <pre
               aria-hidden="true"
               data-testid="syntax-highlight-layer"
+              data-highlighter="prismjs"
+              data-language={language}
               className="col-start-1 row-start-1 m-0 p-4 font-mono text-[13px] leading-6 whitespace-pre pointer-events-none select-none min-w-full min-h-full"
             >
               {highlightedTokens.map((tok, i) => (
-                <span key={i} className={TOKEN_COLOR_CLASSES[tok.type]}>
+                <span key={i} data-token-type={tok.type} className={TOKEN_COLOR_CLASSES[tok.type]}>
                   {tok.value}
                 </span>
               ))}

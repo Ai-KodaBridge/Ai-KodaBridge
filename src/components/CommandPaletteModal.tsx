@@ -5,6 +5,7 @@ import {
   Download,
   FileCode2,
   History,
+  Kanban,
   Palette,
   QrCode,
   Search,
@@ -23,7 +24,7 @@ interface CommandPaletteModalProps {
   onSelectTheme: (theme: ThemeId) => void;
   onOpenFile: (path: string) => void;
   onRunSlashCommand: (command: string, persona?: AiPersona) => void;
-  onOpenSection: (section: 'workbench' | 'memory' | 'changes') => void;
+  onOpenSection: (section: 'workbench' | 'tasks' | 'memory' | 'changes') => void;
   onOpenAudit: () => void;
   onOpenConnect: () => void;
   onExportSession: () => void;
@@ -65,6 +66,17 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
 
   const items = useMemo<PaletteItem[]>(() => {
     const actions: PaletteItem[] = [
+      {
+        id: 'act-tasks',
+        group: 'Інструменти',
+        label: 'Відкрити канбан-дошку завдань для ШІ',
+        hint: 'Постановка і запуск задач',
+        icon: <Kanban className="w-4 h-4 text-[var(--kb-accent-text)]" />,
+        onSelect: () => {
+          onOpenSection('tasks');
+          onClose();
+        },
+      },
       {
         id: 'act-audit',
         group: 'Інструменти',

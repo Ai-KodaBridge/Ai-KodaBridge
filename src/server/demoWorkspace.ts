@@ -74,3 +74,108 @@ export function createUserSession(email: string): UserSession {
 `,
   };
 }
+
+export function createSecondDemoProject(): Record<string, string> {
+  return {
+    'README.md': `# Weather API (Ізольований бекенд-проєкт)
+
+Окремий проєкт API-сервісу прогнозу погоди з кешуванням відповідей.
+`,
+    'package.json': `{
+  "name": "weather-api",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/server.ts"
+  }
+}
+`,
+    'src/server.ts': `import { getCityForecast } from './routes/forecast.ts';
+
+async function main() {
+  const kyiv = await getCityForecast('Kyiv');
+  console.log('Прогноз для Києва:', kyiv);
+}
+
+main();
+`,
+    'src/routes/forecast.ts': `import { MemoryCache } from '../utils/cache.ts';
+
+export interface ForecastData {
+  city: string;
+  tempC: number;
+  condition: string;
+}
+
+const cache = new MemoryCache<ForecastData>(60_000);
+
+export async function getCityForecast(city: string): Promise<ForecastData> {
+  const key = city.trim().toLowerCase();
+  const cached = cache.get(key);
+  if (cached) return cached;
+
+  const fresh: ForecastData = {
+    city: city.trim(),
+    tempC: 18,
+    condition: 'Сонячно',
+  };
+  cache.set(key, fresh);
+  return fresh;
+}
+`,
+    'src/utils/cache.ts': `export class MemoryCache<T> {
+  private readonly store = new Map<string, { value: T; expiresAt: number }>();
+
+  constructor(private readonly ttlMs: number) {}
+
+  get(key: string): T | null {
+    const entry = this.store.get(key);
+    if (!entry || Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  set(key: string, value: T): void {
+    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+  }
+}
+`,
+  };
+}
+
+export function createProjectTemplateFiles(
+  projectName: string,
+  template: 'empty' | 'ts-app' | 'api' = 'ts-app'
+): Record<string, string> {
+  const safePkgName =
+    projectName
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'custom-project';
+
+  if (template === 'empty') {
+    return {
+      'README.md': `# ${projectName}\n\nНовий ізольований проєкт у KodaBridge.\n`,
+      'src/index.ts': `export function hello(name = 'KodaBridge'): string {\n  return \`Привіт, \${name}!\`;\n}\n\nconsole.log(hello());\n`,
+    };
+  }
+
+  if (template === 'api') {
+    return {
+      'README.md': `# ${projectName} API\n\nМодульний HTTP API сервіс.\n`,
+      'package.json': `{\n  "name": "${safePkgName}",\n  "version": "1.0.0",\n  "type": "module"\n}\n`,
+      'src/index.ts': `import { handleHealthCheck } from './routes/health.ts';\n\nconsole.log(handleHealthCheck());\n`,
+      'src/routes/health.ts': `export function handleHealthCheck() {\n  return { ok: true, service: '${safePkgName}', timestamp: Date.now() };\n}\n`,
+    };
+  }
+
+  return {
+    'README.md': `# ${projectName}\n\nНовий TypeScript проєкт.\n`,
+    'package.json': `{\n  "name": "${safePkgName}",\n  "version": "1.0.0",\n  "type": "module"\n}\n`,
+    'src/main.ts': `import { greet } from './utils/greet.ts';\n\nconsole.log(greet('${projectName}'));\n`,
+    'src/utils/greet.ts': `export function greet(target: string): string {\n  return \`Проєкт \${target} готовий до роботи\`;\n}\n`,
+  };
+}
+

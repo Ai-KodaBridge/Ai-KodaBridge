@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Brain, Code2, FolderTree, Globe, History, Link2, Menu, MessageSquareCode, Palette, Play, Shield, Wrench, X } from 'lucide-react';
+import { Brain, Code2, FolderGit2, FolderTree, Globe, History, Kanban, Link2, Menu, MessageSquareCode, Palette, Play, Shield, Wrench, X } from 'lucide-react';
 import { AiAssistantPanel } from './components/AiAssistantPanel';
 import { AuditModal } from './components/AuditModal';
 import { ChangeHistoryView } from './components/ChangeHistoryView';
 import { CodeEditorPanel } from './components/CodeEditorPanel';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
+import { GitHubModal } from './components/GitHubModal';
+import { KanbanBoardView } from './components/KanbanBoardView';
 import { MemoryView } from './components/MemoryView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { PairingModal } from './components/PairingModal';
@@ -17,8 +19,8 @@ import { useRoomSocket } from './hooks/useRoomSocket';
 import type { SecurityFinding, ThemeId } from './shared/types';
 import { THEMES, applyThemeToDocument, resolveInitialTheme } from './utils/themeConfig';
 
-export type DesktopSection = 'workbench' | 'chat' | 'memory' | 'skills' | 'websearch' | 'preview' | 'changes';
-type MobileTab = 'chat' | 'files' | 'code' | 'memory' | 'skills' | 'websearch' | 'preview' | 'changes' | 'connect';
+export type DesktopSection = 'workbench' | 'chat' | 'tasks' | 'memory' | 'skills' | 'websearch' | 'preview' | 'changes';
+type MobileTab = 'chat' | 'tasks' | 'files' | 'code' | 'memory' | 'skills' | 'websearch' | 'preview' | 'changes' | 'connect';
 
 const SECTION_STORAGE_KEY = 'kodabridge_desktop_section';
 const MOBILE_TAB_STORAGE_KEY = 'kodabridge_mobile_tab';
@@ -42,6 +44,7 @@ function useIsDesktop(): boolean {
 function resolveInitialSection(): DesktopSection {
   if (typeof window === 'undefined') return 'workbench';
   const param = new URLSearchParams(window.location.search).get('tab');
+  if (param === 'tasks') return 'tasks';
   if (param === 'memory') return 'memory';
   if (param === 'skills') return 'skills';
   if (param === 'websearch') return 'websearch';
@@ -52,6 +55,7 @@ function resolveInitialSection(): DesktopSection {
   if (
     saved === 'workbench' ||
     saved === 'chat' ||
+    saved === 'tasks' ||
     saved === 'memory' ||
     saved === 'skills' ||
     saved === 'websearch' ||
@@ -66,6 +70,7 @@ function resolveInitialSection(): DesktopSection {
 function resolveInitialMobileTab(): MobileTab {
   if (typeof window === 'undefined') return 'chat';
   const param = new URLSearchParams(window.location.search).get('tab');
+  if (param === 'tasks') return 'tasks';
   if (param === 'memory') return 'memory';
   if (param === 'skills') return 'skills';
   if (param === 'websearch') return 'websearch';
@@ -77,6 +82,7 @@ function resolveInitialMobileTab(): MobileTab {
   const saved = localStorage.getItem(MOBILE_TAB_STORAGE_KEY);
   if (
     saved === 'chat' ||
+    saved === 'tasks' ||
     saved === 'files' ||
     saved === 'code' ||
     saved === 'memory' ||
@@ -117,6 +123,9 @@ export default function App() {
     deleteFile,
     revertChange,
     sendAiMessage,
+    uploadChatAttachments,
+    deleteChatAttachment,
+    importArchiveAsProject,
     exportSessionMarkdown,
     addMemory,
     deleteMemory,
@@ -126,12 +135,27 @@ export default function App() {
     togglePinMessage,
     runProjectAudit,
     startNewChat,
+    selectChatSession,
+    deleteChatSession,
+    createProject,
+    selectProject,
+    deleteProject,
+    searchGithubRepos,
+    connectGithub,
+    importGithubRepo,
+    commitFileToGithub,
+    createTask,
+    updateTask,
+    deleteTask,
+    runTaskWithAi,
+    runNextQueuedTask,
   } = useRoomSocket();
 
   const [desktopSection, setDesktopSection] = useState<DesktopSection>(resolveInitialSection);
   const [mobileTab, setMobileTab] = useState<MobileTab>(resolveInitialMobileTab);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
   const [activeTheme, setActiveTheme] = useState<ThemeId>(resolveInitialTheme);
@@ -170,6 +194,8 @@ export default function App() {
 
   const devices = snapshot?.devices ?? [];
   const memories = snapshot?.memories ?? [];
+  const tasks = snapshot?.tasks ?? [];
+  const openTaskCount = useMemo(() => tasks.filter((t) => t.status !== 'done').length, [tasks]);
   const pendingChanges = snapshot?.pendingChanges ?? [];
   const pcConnected = devices.some((d) => d.role === 'pc' || d.role === 'pc-agent');
   const phoneConnected = devices.some((d) => d.role === 'phone');
@@ -184,8 +210,8 @@ export default function App() {
     return snapshot.changes.find((c) => c.path === snapshot.activeFilePath && !c.reverted);
   }, [snapshot?.activeFilePath, snapshot?.changes]);
 
-  const handleOpenFile = (path: string) => {
-    openFile(path);
+  const handleOpenFile = (path: string, projectId?: string) => {
+    openFile(path, projectId);
     setDesktopSection('workbench');
     setMobileTab('code');
   };
@@ -244,6 +270,7 @@ export default function App() {
             setConnectModalOpen(true);
           }
         }}
+        onOpenGithubModal={() => setGithubModalOpen(true)}
         onOpenCommandPalette={() => setPaletteOpen(true)}
         activeTheme={activeTheme}
         onSelectTheme={setActiveTheme}
@@ -251,7 +278,9 @@ export default function App() {
         connected={connected}
         pcConnected={pcConnected}
         phoneConnected={phoneConnected}
+        githubConnected={snapshot?.githubConnected ?? false}
         memoryCount={memories.length}
+        openTaskCount={openTaskCount}
       />
 
       {errorToast && (
@@ -279,6 +308,24 @@ export default function App() {
               onOpenFile={handleOpenFile}
               onRevertChange={revertChange}
             />
+          ) : desktopSection === 'tasks' ? (
+            <KanbanBoardView
+              projectName={snapshot?.workspaceName ?? 'Проєкт'}
+              projects={snapshot?.projects ?? []}
+              activeProjectId={snapshot?.activeProjectId}
+              tasks={tasks}
+              filePaths={snapshot?.filePaths ?? []}
+              pendingChanges={pendingChanges}
+              aiBusy={snapshot?.aiBusy ?? false}
+              onSelectProject={selectProject}
+              onCreateTask={createTask}
+              onUpdateTask={updateTask}
+              onDeleteTask={deleteTask}
+              onRunTaskWithAi={runTaskWithAi}
+              onRunNextTask={runNextQueuedTask}
+              onOpenFile={handleOpenFile}
+              onOpenChat={() => setDesktopSection('chat')}
+            />
           ) : desktopSection === 'memory' ? (
             <MemoryView
               memories={memories}
@@ -289,7 +336,13 @@ export default function App() {
           ) : desktopSection === 'skills' ? (
             <SkillsManagerView />
           ) : desktopSection === 'websearch' ? (
-            <WebSearchView onSendMessage={(q) => sendAiMessage(q, 'fast')} aiBusy={snapshot?.aiBusy ?? false} />
+            <WebSearchView
+              onSendMessage={(q, mode) => {
+                setDesktopSection('workbench');
+                sendAiMessage(q, mode);
+              }}
+              aiBusy={snapshot?.aiBusy ?? false}
+            />
           ) : desktopSection === 'preview' ? (
             <ProjectPreviewRunner
               filePaths={snapshot?.filePaths ?? []}
@@ -300,6 +353,8 @@ export default function App() {
             <div className="w-full h-full">
               <AiAssistantPanel
                 messages={snapshot?.messages ?? []}
+                chatSessions={snapshot?.chatSessions ?? []}
+                activeChatSessionId={snapshot?.activeChatSessionId}
                 aiBusy={snapshot?.aiBusy ?? false}
                 liveToolSteps={liveToolSteps}
                 devices={devices}
@@ -309,6 +364,13 @@ export default function App() {
                 ollamaModels={snapshot?.ollamaModels ?? []}
                 memoryCount={memories.length}
                 onSendMessage={sendAiMessage}
+                onUploadAttachments={uploadChatAttachments}
+                onDeleteAttachment={deleteChatAttachment}
+                onImportArchiveProject={async (attId) => {
+                  const ok = await importArchiveAsProject(attId);
+                  if (ok) setDesktopSection('workbench');
+                  return ok;
+                }}
                 onSendFeedback={sendFeedback}
                 onTogglePinMessage={togglePinMessage}
                 onOpenFile={handleOpenFile}
@@ -320,21 +382,29 @@ export default function App() {
                 onOpenMemory={() => setDesktopSection('memory')}
                 onOpenAudit={() => setAuditOpen(true)}
                 onStartNewChat={startNewChat}
+                onSelectChatSession={selectChatSession}
+                onDeleteChatSession={deleteChatSession}
               />
             </div>
           ) : (
             <>
-              <div className="w-[260px] shrink-0 h-full">
+              <div className="w-[270px] shrink-0 h-full">
                 <FileTreeSidebar
                   workspaceName={snapshot?.workspaceName ?? 'Завантаження...'}
                   workspaceSource={snapshot?.workspaceSource ?? 'sandbox'}
+                  projects={snapshot?.projects ?? []}
+                  activeProjectId={snapshot?.activeProjectId}
                   filePaths={snapshot?.filePaths ?? []}
                   pendingChanges={pendingChanges}
                   activeFilePath={snapshot?.activeFilePath ?? null}
                   onSelectFile={handleOpenFile}
-                  onCreateFile={(path) => createFile(path, '')}
-                  onDeleteFile={deleteFile}
+                  onCreateFile={(path, projectId) => createFile(path, '', projectId)}
+                  onDeleteFile={(path, projectId) => deleteFile(path, projectId)}
+                  onSelectProject={selectProject}
+                  onCreateProject={createProject}
+                  onDeleteProject={deleteProject}
                   onOpenConnect={() => setConnectModalOpen(true)}
+                  onOpenGithub={() => setGithubModalOpen(true)}
                   onSearchProject={searchProject}
                   onInsertSnippet={handleInsertSnippet}
                 />
@@ -360,6 +430,8 @@ export default function App() {
               <div className="w-[400px] shrink-0 h-full">
                 <AiAssistantPanel
                   messages={snapshot?.messages ?? []}
+                  chatSessions={snapshot?.chatSessions ?? []}
+                  activeChatSessionId={snapshot?.activeChatSessionId}
                   aiBusy={snapshot?.aiBusy ?? false}
                   liveToolSteps={liveToolSteps}
                   devices={devices}
@@ -369,6 +441,9 @@ export default function App() {
                   ollamaModels={snapshot?.ollamaModels ?? []}
                   memoryCount={memories.length}
                   onSendMessage={sendAiMessage}
+                  onUploadAttachments={uploadChatAttachments}
+                  onDeleteAttachment={deleteChatAttachment}
+                  onImportArchiveProject={importArchiveAsProject}
                   onSendFeedback={sendFeedback}
                   onTogglePinMessage={togglePinMessage}
                   onOpenFile={handleOpenFile}
@@ -380,6 +455,8 @@ export default function App() {
                   onOpenMemory={() => setDesktopSection('memory')}
                   onOpenAudit={() => setAuditOpen(true)}
                   onStartNewChat={startNewChat}
+                  onSelectChatSession={selectChatSession}
+                  onDeleteChatSession={deleteChatSession}
                 />
               </div>
             </>
@@ -392,6 +469,8 @@ export default function App() {
               <div className="w-full h-full">
                 <AiAssistantPanel
                   messages={snapshot?.messages ?? []}
+                  chatSessions={snapshot?.chatSessions ?? []}
+                  activeChatSessionId={snapshot?.activeChatSessionId}
                   aiBusy={snapshot?.aiBusy ?? false}
                   liveToolSteps={liveToolSteps}
                   devices={devices}
@@ -401,6 +480,13 @@ export default function App() {
                   ollamaModels={snapshot?.ollamaModels ?? []}
                   memoryCount={memories.length}
                   onSendMessage={sendAiMessage}
+                  onUploadAttachments={uploadChatAttachments}
+                  onDeleteAttachment={deleteChatAttachment}
+                  onImportArchiveProject={async (attId) => {
+                    const ok = await importArchiveAsProject(attId);
+                    if (ok) setMobileTab('files');
+                    return ok;
+                  }}
                   onSendFeedback={sendFeedback}
                   onTogglePinMessage={togglePinMessage}
                   onOpenFile={handleOpenFile}
@@ -412,6 +498,8 @@ export default function App() {
                   onOpenMemory={() => setMobileTab('memory')}
                   onOpenAudit={() => setAuditOpen(true)}
                   onStartNewChat={startNewChat}
+                  onSelectChatSession={selectChatSession}
+                  onDeleteChatSession={deleteChatSession}
                 />
               </div>
             )}
@@ -421,13 +509,19 @@ export default function App() {
                 <FileTreeSidebar
                   workspaceName={snapshot?.workspaceName ?? 'Завантаження...'}
                   workspaceSource={snapshot?.workspaceSource ?? 'sandbox'}
+                  projects={snapshot?.projects ?? []}
+                  activeProjectId={snapshot?.activeProjectId}
                   filePaths={snapshot?.filePaths ?? []}
                   pendingChanges={pendingChanges}
                   activeFilePath={snapshot?.activeFilePath ?? null}
                   onSelectFile={handleOpenFile}
-                  onCreateFile={(path) => createFile(path, '')}
-                  onDeleteFile={deleteFile}
+                  onCreateFile={(path, projectId) => createFile(path, '', projectId)}
+                  onDeleteFile={(path, projectId) => deleteFile(path, projectId)}
+                  onSelectProject={selectProject}
+                  onCreateProject={createProject}
+                  onDeleteProject={deleteProject}
                   onOpenConnect={() => setMobileTab('connect')}
+                  onOpenGithub={() => setGithubModalOpen(true)}
                   onSearchProject={searchProject}
                   onInsertSnippet={handleInsertSnippet}
                 />
@@ -453,6 +547,28 @@ export default function App() {
               </div>
             )}
 
+            {mobileTab === 'tasks' && (
+              <div className="w-full h-full flex">
+                <KanbanBoardView
+                  projectName={snapshot?.workspaceName ?? 'Проєкт'}
+                  projects={snapshot?.projects ?? []}
+                  activeProjectId={snapshot?.activeProjectId}
+                  tasks={tasks}
+                  filePaths={snapshot?.filePaths ?? []}
+                  pendingChanges={pendingChanges}
+                  aiBusy={snapshot?.aiBusy ?? false}
+                  onSelectProject={selectProject}
+                  onCreateTask={createTask}
+                  onUpdateTask={updateTask}
+                  onDeleteTask={deleteTask}
+                  onRunTaskWithAi={runTaskWithAi}
+                  onRunNextTask={runNextQueuedTask}
+                  onOpenFile={handleOpenFile}
+                  onOpenChat={() => setMobileTab('chat')}
+                />
+              </div>
+            )}
+
             {mobileTab === 'memory' && (
               <div className="w-full h-full flex">
                 <MemoryView
@@ -472,7 +588,13 @@ export default function App() {
 
             {mobileTab === 'websearch' && (
               <div className="w-full h-full flex">
-                <WebSearchView onSendMessage={(q) => sendAiMessage(q, 'fast')} aiBusy={snapshot?.aiBusy ?? false} />
+                <WebSearchView
+                  onSendMessage={(q, mode) => {
+                    setMobileTab('chat');
+                    sendAiMessage(q, mode);
+                  }}
+                  aiBusy={snapshot?.aiBusy ?? false}
+                />
               </div>
             )}
 
@@ -613,6 +735,20 @@ export default function App() {
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    onClick={() => { setMobileTab('tasks'); setMobileMoreOpen(false); }}
+                    className="flex items-center gap-3 p-3 rounded-xl bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] text-left cursor-pointer"
+                  >
+                    <Kanban className="w-5 h-5 text-[var(--kb-accent-text)] shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold">Завдання (Канбан)</div>
+                      <div className="text-[10px] text-[var(--kb-text-muted)] tabular-nums">
+                        Активних задач: {openTaskCount}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => { setMobileTab('websearch'); setMobileMoreOpen(false); }}
                     className="flex items-center gap-3 p-3 rounded-xl bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] text-left cursor-pointer"
                   >
@@ -668,6 +804,18 @@ export default function App() {
                     <div>
                       <div className="text-xs font-semibold">Звʼязок з ПК</div>
                       <div className="text-[10px] text-[var(--kb-text-muted)]">Підключення додатку</div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => { setGithubModalOpen(true); setMobileMoreOpen(false); }}
+                    className="flex items-center gap-3 p-3 rounded-xl bg-[var(--kb-elevated)] hover:opacity-90 border border-[var(--kb-border)] text-left cursor-pointer"
+                  >
+                    <FolderGit2 className="w-5 h-5 text-[var(--kb-accent-text)] shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold">GitHub</div>
+                      <div className="text-[10px] text-[var(--kb-text-muted)]">Імпорт і коміти</div>
                     </div>
                   </button>
 
@@ -777,6 +925,22 @@ export default function App() {
         onRunAudit={runProjectAudit}
         onOpenFile={handleOpenFile}
         onFixWithAi={handleFixAuditFinding}
+      />
+
+      {/* GitHub Search, Import & Commit Modal */}
+      <GitHubModal
+        isOpen={githubModalOpen}
+        onClose={() => setGithubModalOpen(false)}
+        githubConnected={snapshot?.githubConnected ?? false}
+        githubHasToken={snapshot?.githubHasToken ?? false}
+        githubRepo={snapshot?.githubRepo}
+        githubBranch={snapshot?.githubBranch}
+        activeFilePath={snapshot?.activeFilePath ?? null}
+        filePaths={snapshot?.filePaths ?? []}
+        onSearchRepos={searchGithubRepos}
+        onConnectGithub={connectGithub}
+        onImportRepo={importGithubRepo}
+        onCommitFile={commitFileToGithub}
       />
     </div>
   );

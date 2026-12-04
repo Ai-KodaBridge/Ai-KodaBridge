@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Command, Monitor, Palette, Smartphone } from 'lucide-react';
+import { Command, FolderGit2, Monitor, Palette, Smartphone } from 'lucide-react';
 import type { DesktopSection } from '../App';
 import type { ThemeId } from '../shared/types';
 import { THEMES } from '../utils/themeConfig';
@@ -9,6 +9,7 @@ interface TopBarProps {
   activeSection: DesktopSection;
   onSelectSection: (section: DesktopSection) => void;
   onOpenConnectModal: () => void;
+  onOpenGithubModal: () => void;
   onOpenCommandPalette: () => void;
   activeTheme: ThemeId;
   onSelectTheme: (theme: ThemeId) => void;
@@ -16,13 +17,16 @@ interface TopBarProps {
   connected: boolean;
   pcConnected: boolean;
   phoneConnected: boolean;
+  githubConnected?: boolean;
   memoryCount: number;
+  openTaskCount?: number;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   activeSection,
   onSelectSection,
   onOpenConnectModal,
+  onOpenGithubModal,
   onOpenCommandPalette,
   activeTheme,
   onSelectTheme,
@@ -30,7 +34,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   connected,
   pcConnected,
   phoneConnected,
+  githubConnected = false,
   memoryCount,
+  openTaskCount = 0,
 }) => {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const currentTheme = THEMES.find((t) => t.id === activeTheme) ?? THEMES[0];
@@ -46,10 +52,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       </a>
 
       {/* Zone 2: Desktop navigation links */}
-      <nav aria-label="Основна навігація" className="hidden lg:flex items-center gap-4 xl:gap-6 overflow-x-auto">
+      <nav aria-label="Основна навігація" className="hidden lg:flex items-center gap-4 xl:gap-5 overflow-x-auto">
         {[
           { id: 'workbench', label: 'Редактор' },
           { id: 'chat', label: 'Чат ШІ' },
+          { id: 'tasks', label: openTaskCount > 0 ? `Завдання (${openTaskCount})` : 'Завдання' },
           { id: 'memory', label: `Памʼять (${memoryCount})` },
           { id: 'skills', label: 'Скіли' },
           { id: 'websearch', label: 'Пошук' },
@@ -82,8 +89,24 @@ export const TopBar: React.FC<TopBarProps> = ({
         </span>
       </div>
 
-      {/* Zone 3: Command Palette, Theme Switcher & Connect CTA */}
+      {/* Zone 3: GitHub, Command Palette, Theme Switcher & Connect CTA */}
       <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenGithubModal}
+          aria-label="Підключити або відкрити GitHub"
+          title="GitHub Проєкти та Коміти"
+          data-testid="topbar-github-btn"
+          className={`hidden sm:flex px-2 lg:px-2.5 py-1.5 text-xs font-medium border rounded-lg items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[34px] lg:min-h-[36px] ${
+            githubConnected
+              ? 'bg-[var(--kb-accent-soft)] border-[var(--kb-accent-border)] text-[var(--kb-accent-text)]'
+              : 'bg-[var(--kb-elevated)] border-[var(--kb-border)] text-[var(--kb-text-body)] hover:opacity-90'
+          }`}
+        >
+          <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden md:inline">GitHub</span>
+        </button>
+
         <button
           type="button"
           onClick={onOpenCommandPalette}
